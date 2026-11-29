@@ -1,0 +1,12 @@
+{
+  "name": "phomai-gpt-studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "dependencies": {
+    "puppeteer-core": "24.40.0"
+  }
+}

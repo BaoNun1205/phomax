@@ -1,0 +1,11 @@
+node_modules/
+.data/
+output/
+tmp/
+__pycache__/
+*.py[cod]
+*.dpapi
+.env
+.env.*
+!.env.example
+*.log
