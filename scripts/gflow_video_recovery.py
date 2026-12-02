@@ -43,7 +43,7 @@ class VideoPreparation(nothing_submitted):
 
 def install_video_recovery():
     # This worker runs one video command. Opening the session and creating its empty
-    # project both precede the generation request in gflow 0.103.0.
+    # project both precede the generation request in gflow 0.110.0.
     FlowApiClient.__aenter__ = guard_video_setup(FlowApiClient.__aenter__, "opening the Flow session")
     FlowApiClient.create_project = guard_video_setup(FlowApiClient.create_project, "creating the Flow project")
 

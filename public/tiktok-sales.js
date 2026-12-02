@@ -1,8 +1,9 @@
 import { defaultSalesChannel, salesChannels } from './sales-channels.js';
+import { updateProjectAction } from './compose.js';
 
 const $ = id => document.getElementById(id);
-const active = product => ['queuedPreparation', 'writing', 'generating', 'writingVideos', 'queuedVideos', 'generatingVideos'].includes(product?.status);
-const queued = product => ['queuedPreparation', 'queuedVideos'].includes(product?.status);
+const queued = product => ['queuedPreparation', 'queuedImages', 'queuedVideoPrompts', 'queuedVideos'].includes(product?.status);
+const active = product => queued(product) || ['writing', 'generating', 'writingVideos', 'generatingVideos'].includes(product?.status);
 const photoRatios = ['1:1', '16:9', '9:16', '3:2', '2:3'];
 
 export function initTikTokSales({ api, readFileData, loadReferenceFiles, icon, onBusy, onProductChange, onSettingsChange, closeSidebar }) {
@@ -22,8 +23,10 @@ export function initTikTokSales({ api, readFileData, loadReferenceFiles, icon, o
   let product, guide, models = [], accounts = [], attachments = [], timer, pollingId, submitting = false, reading = false;
   let loading, requestedProductId, opening = false, configuringLegacy = false;
   let deleteTarget, deleting = false, historyVersion = 0;
+  let projectActivity;
   let editIndex, savingEdit = false, stopping = false;
   let draft, draftTimer;
+  let selectedChannel = defaultSalesChannel;
   options($('product-channel'), salesChannels.map(channel => [channel.id, channel.name]), defaultSalesChannel);
   const remembered = (() => { try { return JSON.parse(localStorage.getItem('studio-tiktok-settings')) ?? {}; } catch { return {}; } })();
   const navigationLocked = () => submitting || reading || opening || deleting || stopping;
@@ -121,8 +124,17 @@ export function initTikTokSales({ api, readFileData, loadReferenceFiles, icon, o
       if (locked && !current) link.setAttribute('aria-disabled', 'true');
       else link.removeAttribute('aria-disabled');
     }
+    updateHistoryActions();
+  }
+
+  function updateHistoryActions() {
     for (const button of historyList.querySelectorAll('[data-delete-product-id]')) {
-      button.disabled = formLocked() || button.dataset.running === 'true';
+      const id = button.dataset.deleteProductId, current = id === product?.id;
+      const task = projectActivity?.products[id];
+      const linked = projectActivity?.flow[button.dataset.videoProjectId] ?? projectActivity?.images[button.dataset.imageProjectId];
+      const fallback = current ? product.status : !projectActivity ? button.dataset.productStatus : null;
+      const status = task && task !== 'updating' && linked !== 'enhancingVideo' ? task : linked ?? task ?? fallback;
+      updateProjectAction(button, status, deleting || (current && (formLocked() || savingEdit)));
     }
   }
 
@@ -156,26 +168,33 @@ export function initTikTokSales({ api, readFileData, loadReferenceFiles, icon, o
         const row = document.createElement('div');
         const link = document.createElement('a');
         const remove = document.createElement('button');
+        const complete = document.createElement('span');
         row.className = 'project-entry';
         link.className = 'subnav-item project-link';
         link.href = '#/ban-hang-tiktok/' + item.id;
         link.dataset.productId = item.id;
         link.textContent = item.name;
         link.title = active(item) ? `${item.name} · ${item.stage}` : item.name;
+        complete.className = 'project-complete-mark';
+        complete.title = 'Hoàn tất 3/3 video · Xóa logo + Ultra HD 1080p';
+        complete.setAttribute('role', 'img');
+        complete.setAttribute('aria-label', complete.title);
+        complete.hidden = item.finishedVideoCount !== 3;
+        complete.append(icon('check'));
         remove.type = 'button';
         remove.className = 'icon-button delete-project-button';
         remove.dataset.deleteProductId = item.id;
-        remove.dataset.running = String(active(item));
-        remove.title = 'Xóa bộ ' + item.name;
-        remove.setAttribute('aria-label', remove.title);
-        remove.append(icon('trash'));
+        remove.dataset.productStatus = item.status;
+        remove.dataset.deleteLabel = 'Xóa bộ ' + item.name;
+        if (item.projectId) remove.dataset.imageProjectId = item.projectId;
+        if (item.flowProjectId) remove.dataset.videoProjectId = item.flowProjectId;
         remove.addEventListener('click', () => {
           deleteTarget = item.id;
           $('delete-product-description').textContent = `Xóa “${item.name}” cùng ảnh tham chiếu, ảnh và video đã lưu trên máy? Thao tác này không thể hoàn tác.`;
           deleteProductError();
           deleteDialog.showModal();
         });
-        row.append(link, remove);
+        row.append(link, complete, remove);
         return row;
       });
       group.append(...entries);
@@ -191,16 +210,19 @@ export function initTikTokSales({ api, readFileData, loadReferenceFiles, icon, o
     if (previousId !== value.id || value.settings) configuringLegacy = false;
     const revisions = value.items.filter(item => item.revision).length;
     $('product-resume').textContent = value.settings
-      ? revisions ? `Tiếp tục · Chỉnh ${revisions} ảnh` : value.completed === 7 ? 'Tiếp tục · Tạo video' : 'Tiếp tục · Tạo ảnh'
+      ? revisions ? `Tiếp tục · Chỉnh ${revisions} ảnh` : value.completed === 7 ? 'Tiếp theo · Tạo video' : 'Tiếp tục · Tạo ảnh'
       : configuringLegacy ? 'Bắt đầu tạo 3 video' : 'Tạo 3 video từ bộ ảnh này';
-    status(value.error ? `${value.stage} ${value.error}` : value.status === 'success' && value.stage !== 'Đã viết lại 3 prompt video.' ? '' : value.stage, Boolean(value.error) && value.status !== 'cancelled');
+    status(value.error ? `${value.stage} ${value.error}` : value.status === 'success' && !value.stage?.startsWith('Đã viết lại ') ? '' : value.stage, Boolean(value.error) && value.status !== 'cancelled');
     controls();
     onProductChange();
   }
 
   function selectOption(id, value) {
     const select = $(id);
-    if (typeof value === 'string' && [...select.options].some(option => option.value === value)) select.value = value;
+    if (typeof value === 'string' && [...select.options].some(option => option.value === value)) {
+      select.value = value;
+      if (id === 'product-channel') selectedChannel = value;
+    }
   }
 
   function fillForm(value) {
@@ -487,15 +509,7 @@ export function initTikTokSales({ api, readFileData, loadReferenceFiles, icon, o
     opening = true; controls();
     try {
       if (await saveFormDraft() === false) return;
-      const [products] = await Promise.all([
-        loadHistory(),
-        guide ? Promise.resolve() : api('/api/sales/guide').then(setGuide)
-      ]);
-      const templates = guide.templates.map(template => template.index);
-      const previous = products.find(item => (item.channelId ?? defaultSalesChannel) === channelId);
-      const saved = previous && (await api('/api/products/' + previous.id)).product;
-      const previousTemplate = saved?.template?.index ?? saved?.templateIndex;
-      const nextTemplate = templates[templates.indexOf(previousTemplate) + 1] ?? templates[0];
+      const nextTemplate = await nextChannelTemplate(channelId);
 
       resetProduct();
       selectOption('product-channel', channelId);
@@ -513,8 +527,35 @@ export function initTikTokSales({ api, readFileData, loadReferenceFiles, icon, o
       onProductChange();
     } finally { opening = false; controls(); }
   }
+  async function nextChannelTemplate(channelId, excludeId) {
+    const [products] = await Promise.all([
+      loadHistory(),
+      guide ? Promise.resolve() : api('/api/sales/guide').then(setGuide)
+    ]);
+    const templates = guide.templates.map(template => template.index);
+    const previous = products.find(item => item.id !== excludeId && (item.channelId ?? defaultSalesChannel) === channelId);
+    const saved = previous && (await api('/api/products/' + previous.id)).product;
+    const previousTemplate = saved?.template?.index ?? saved?.templateIndex;
+    return templates[templates.indexOf(previousTemplate) + 1] ?? templates[0];
+  }
   $('product-new').addEventListener('click', () => newProduct().catch(error => status(error.message, true)));
-  $('product-channel').addEventListener('change', scheduleDraftSave);
+  $('product-channel').addEventListener('change', async event => {
+    const channelId = event.target.value, previousChannel = selectedChannel;
+    clearTimeout(draftTimer); draftTimer = undefined;
+    opening = true; controls();
+    status('Đang chọn mẫu mới nhất của kênh…');
+    try {
+      await draft?.pending;
+      const nextTemplate = await nextChannelTemplate(channelId, draft?.id);
+      if (nextTemplate !== undefined) selectOption('product-template', String(nextTemplate));
+      selectedChannel = channelId;
+      scheduleDraftSave();
+      status();
+    } catch (error) {
+      selectOption('product-channel', previousChannel);
+      status(error.message, true);
+    } finally { opening = false; controls(); }
+  });
   function deleteProductError(text = '') {
     const element = $('delete-product-error');
     element.textContent = text;
@@ -523,13 +564,16 @@ export function initTikTokSales({ api, readFileData, loadReferenceFiles, icon, o
   $('cancel-delete-product').addEventListener('click', () => deleteDialog.close());
   deleteDialog.addEventListener('cancel', event => { if (deleting) event.preventDefault(); });
   $('confirm-delete-product').addEventListener('click', async () => {
-    if (formLocked() || !deleteTarget) return;
+    if (!deleteTarget || deleting || (deleteTarget === product?.id && (formLocked() || savingEdit))) return;
     const id = deleteTarget;
     deleting = $('confirm-delete-product').disabled = $('cancel-delete-product').disabled = true;
     deleteProductError();
     controls();
     try {
-      await saveFormDraft();
+      if (draft?.id === id) {
+        clearTimeout(draftTimer); draftTimer = undefined;
+        await draft.pending;
+      }
       await api('/api/products/' + id, { method: 'DELETE' });
       historyVersion++;
       historyList.querySelector(`[data-product-id="${id}"]`)?.closest('.project-entry').remove();
@@ -556,7 +600,7 @@ export function initTikTokSales({ api, readFileData, loadReferenceFiles, icon, o
     const wasQueued = queued(product);
     try {
       const { product: next } = await api(`/api/products/${id}/cancel`, { method: 'POST' });
-      if (wasQueued) render(next);
+      if (wasQueued || !active(next)) render(next);
       if (!wasQueued && next.items.length) location.hash = '#/ban-hang-tiktok/anh';
       if (active(next)) watch(id);
       else { clearTimeout(timer); pollingId = null; await loadHistory(); }
@@ -773,6 +817,9 @@ export function initTikTokSales({ api, readFileData, loadReferenceFiles, icon, o
     retry(group, index, prompt) {
       return action(`/${group}/${index}`, { prompt, accountId: settings().accountId });
     },
+    rewriteVideoPrompt(index) {
+      return action(`/video-prompts/${index + 1}`, {});
+    },
     async refreshAfterVideo(projectId) {
       const previous = product;
       if (!previous?.error || previous.flowProjectId !== projectId || submitting || active(previous)) return;
@@ -781,6 +828,13 @@ export function initTikTokSales({ api, readFileData, loadReferenceFiles, icon, o
     },
     loadHistory,
     updateHistorySelection,
+    setProjectActivity(value) {
+      const previous = projectActivity;
+      projectActivity = value;
+      updateHistoryActions();
+      if (previous && (previous.galleryRevision !== value.galleryRevision ||
+          Object.keys(previous.products).some(id => !value.products[id]))) loadHistory().catch(() => {});
+    },
     route(id, entering) {
       requestedProductId = id;
       if (loading) return loading;

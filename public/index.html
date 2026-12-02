@@ -43,6 +43,9 @@
         <path d="M20 7v5h-5M4 17v-5h5" />
         <path d="M6 7a7 7 0 0 1 12-1l2 3M4 15l2 3a7 7 0 0 0 12-1" />
       </symbol>
+      <symbol id="i-redo" viewBox="0 0 24 24">
+        <path d="M20 4v5h-5M20 9a8 8 0 1 0 0 6" />
+      </symbol>
       <symbol id="i-terminal" viewBox="0 0 24 24">
         <rect x="3" y="5" width="18" height="14" rx="2" />
         <path d="m7 9 3 3-3 3m6 0h4" />
@@ -50,12 +53,20 @@
       <symbol id="i-download" viewBox="0 0 24 24">
         <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4" />
       </symbol>
-      <symbol id="i-send" viewBox="0 0 24 24">
-        <path d="M22 2 9.5 14.5M22 2l-8 20-4.5-7.5L2 10 22 2Z" />
+      <symbol id="i-video-enhance" viewBox="0 0 24 24">
+        <rect x="3" y="6" width="16" height="15" rx="2" />
+        <path d="M8 17h6m-3-2v-5m-2 2 2-2 2 2" />
+        <path d="m19 1 1.1 2.9L23 5l-2.9 1.1L19 9l-1.1-2.9L15 5l2.9-1.1L19 1Z" fill="var(--card)" />
       </symbol>
       <symbol id="i-phone" viewBox="0 0 24 24">
         <rect x="6" y="2.5" width="12" height="19" rx="2" />
         <path d="M10 18h4" />
+      </symbol>
+      <symbol id="i-qr" viewBox="0 0 24 24">
+        <rect x="3" y="3" width="6" height="6" rx="1" />
+        <rect x="15" y="3" width="6" height="6" rx="1" />
+        <rect x="3" y="15" width="6" height="6" rx="1" />
+        <path d="M13 13h4v4h4m-8 4h4v-2m4 2v-1m0-7v1" />
       </symbol>
       <symbol id="i-spark" viewBox="0 0 24 24">
         <path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5L12 3ZM20 2v4m-2-2h4" />
@@ -179,9 +190,6 @@
             <use href="#i-user" />
           </svg><span>Tài khoản</span></a>
         <div class="sidebar-footer-bottom">
-          <button id="nav-settings" type="button" class="nav-item" aria-haspopup="dialog" data-nav="settings"><svg class="icon">
-              <use href="#i-settings" />
-            </svg><span>Cài đặt</span></button>
           <div class="theme-switch" role="group" aria-label="Giao diện sáng hoặc tối"><button id="theme-light"
               class="icon-button" aria-label="Giao diện sáng" aria-pressed="false"><svg class="icon">
                 <use href="#i-sun" />
@@ -215,7 +223,7 @@
         <div class="sales-nav-heading">
           <nav class="sales-tabs" aria-label="Các bước KOL Review">
             <a id="sales-tab-product" href="#/ban-hang-tiktok/thong-tin" aria-controls="sales-page">Thông tin sản phẩm</a>
-            <a id="sales-tab-images" href="#/ban-hang-tiktok/anh" aria-controls="images-page">Tạo ảnh GPT</a>
+            <a id="sales-tab-images" href="#/ban-hang-tiktok/anh" aria-controls="images-page">Tạo ảnh</a>
             <a id="sales-tab-videos" href="#/ban-hang-tiktok/video" aria-controls="flow-page">Tạo video</a>
           </nav>
           <button id="sales-kol-open" class="button secondary" type="button" aria-haspopup="dialog">Thư viện ảnh KOL</button>
@@ -240,7 +248,7 @@
         </details>
       </section>
       <div id="sales-workspace-empty" class="sales-workspace-empty" hidden role="status"></div>
-      <section id="images-page" class="images-page" aria-label="Tạo ảnh GPT">
+      <section id="images-page" class="images-page" aria-label="Tạo ảnh">
         <div class="image-workspace">
           <section class="composer" aria-label="Nội dung và cài đặt tạo ảnh">
             <form id="image-form">
@@ -269,6 +277,8 @@
                     <option>3:2</option>
                     <option>1:1</option>
                     <option>2:3</option>
+                    <option data-flow-only hidden disabled>4:3</option>
+                    <option data-flow-only hidden disabled>3:4</option>
                     <option>9:16</option>
                   </select>
                   <div class="output-setting"><span>Số ảnh mỗi prompt</span><span class="count-chip">1 ảnh</span></div>
@@ -400,7 +410,7 @@
                   <strong id="flow-list-title">Danh sách Video tạo hàng loạt</strong>
                   <span id="flow-prompt-count" class="muted small">0 video</span>
                 </div>
-                <p id="flow-list-hint" class="composer-hint muted small">Mỗi video được cài đặt riêng: Khung hình, Thành phần, hoặc Chỉ dùng chữ. Tạo tuần tự một lần cho toàn bộ danh sách.</p>
+                <p id="flow-list-hint" class="composer-hint muted small">Bạn có thể tạo riêng từng video hoặc chạy cả danh sách theo thứ tự.</p>
                 <div id="flow-prompts" class="prompt-list flow-prompt-list"></div>
                 <div class="prompt-actions">
                   <button id="flow-add-video" class="button secondary" type="button"><svg class="icon">
@@ -637,7 +647,8 @@
                   <div>
                     <label for="product-background">Nền chính của KOL</label>
                     <select id="product-background">
-                      <option value="default">Nền hiện tại theo sản phẩm</option>
+                      <option value="default">Nền livestream</option>
+                      <option value="product">Nền theo sản phẩm</option>
                       <option value="factory">Kho xưởng sản xuất</option>
                     </select>
                   </div>
@@ -821,6 +832,15 @@
                       class="status-tag">Chưa đăng nhập</span><span id="account-plan" class="status-tag" hidden></span>
                   </div>
                   <p id="account-checked" class="muted small"></p>
+                  <div class="script-account-grid">
+                    <div class="flow-setting-item">
+                      <label for="account-image-model">Model tạo ảnh</label>
+                      <select id="account-image-model" disabled>
+                        <option value="gpt-image-2">GPT Image 2</option>
+                        <option value="gpt-image-2.6-sunburst">GPT Image 2.6 Sunburst</option>
+                      </select>
+                    </div>
+                  </div>
                   <div class="account-actions"><button id="check-session" class="button secondary" type="button"
                       disabled><svg class="icon">
                         <use href="#i-refresh" />
@@ -864,8 +884,39 @@
                       <option value="gpt-oss-120b-medium">GPT-OSS 120B (Medium)</option>
                     </select>
                   </div>
+                  <div id="script-codex-field" class="flow-setting-item" hidden>
+                    <label for="script-codex-model">Mô hình Codex</label>
+                    <select id="script-codex-model" disabled></select>
+                  </div>
                 </div>
                 <div id="script-backend-message" role="status"></div>
+              </section>
+              <section class="accounts-panel" aria-labelledby="image-settings-title">
+                <div class="accounts-heading">
+                  <div>
+                    <h2 id="image-settings-title">Nguồn tạo ảnh</h2>
+                    <p>Chọn dịch vụ và mô hình tạo ảnh cho KOL Review.</p>
+                  </div>
+                </div>
+                <div class="script-account-grid">
+                  <div class="flow-setting-item">
+                    <label for="image-backend-provider">Chế độ chạy</label>
+                    <select id="image-backend-provider" disabled>
+                      <option value="gpt">Chỉ dùng GPT</option>
+                      <option value="flow">Chỉ dùng Google Flow</option>
+                    </select>
+                  </div>
+                  <div id="image-gpt-field" class="flow-setting-item">
+                    <label for="image-gpt-model">Mô hình GPT</label>
+                    <select id="image-gpt-model" disabled></select>
+                  </div>
+                  <div id="image-flow-field" class="flow-setting-item" hidden>
+                    <label for="image-flow-model">Mô hình Google Flow</label>
+                    <select id="image-flow-model" disabled></select>
+                    <p class="script-mode-hint muted small">Dùng tài khoản Google Flow số 1.</p>
+                  </div>
+                </div>
+                <div id="image-backend-message" role="status"></div>
               </section>
               <section aria-labelledby="script-connections-title">
                 <div class="accounts-heading">
@@ -959,26 +1010,6 @@
       <div class="dialog-footer">
         <button type="button" class="button secondary" data-close="sales-guide-dialog">Đóng</button>
         <button id="sales-guide-save" type="submit" class="button primary">Lưu hướng dẫn và mẫu</button>
-      </div>
-    </form>
-  </dialog>
-  <dialog id="settings-dialog" class="dialog session-dialog" aria-labelledby="settings-title">
-    <div class="dialog-heading">
-      <h2 id="settings-title">Cài đặt Telegram</h2>
-      <button type="button" class="icon-button" data-close="settings-dialog" aria-label="Đóng cài đặt"><svg class="icon">
-          <use href="#i-close" />
-        </svg></button>
-    </div>
-    <p class="muted">Nhắn <code>/start</code> cho bot khi gửi vào chat riêng, hoặc cấp quyền gửi tệp cho bot trong nhóm hay kênh.</p>
-    <form id="telegram-settings-form">
-      <label for="telegram-chat-id">Chat ID</label>
-      <input id="telegram-chat-id" autocomplete="off" spellcheck="false" placeholder="ID dạng số hoặc @kenh" maxlength="65" required>
-      <label for="telegram-token">Bot Token</label>
-      <input id="telegram-token" type="password" autocomplete="new-password" maxlength="149">
-      <div id="telegram-settings-status" role="status"></div>
-      <div class="dialog-footer">
-        <button type="button" class="button secondary" data-close="settings-dialog">Đóng</button>
-        <button id="telegram-settings-save" type="submit" class="button primary" disabled>Lưu cài đặt</button>
       </div>
     </form>
   </dialog>
@@ -1115,7 +1146,7 @@
     </div>
     <form id="flow-create-form"><label for="flow-account-name">Tên dễ nhớ</label><input id="flow-account-name"
         maxlength="80" required placeholder="Ví dụ: Google cá nhân 1" autocomplete="off">
-      <p class="muted small">Bước tiếp theo sẽ mở Flow để bạn đăng nhập Google.</p>
+      <p id="flow-create-hint" class="muted small">Bước tiếp theo sẽ mở Flow để bạn đăng nhập Google.</p>
       <div id="flow-create-error" role="alert"></div>
       <div class="dialog-footer"><button id="flow-create-close" type="button"
           class="button secondary">Hủy</button><button id="flow-create-submit" type="submit" class="button primary">Thêm
@@ -1220,6 +1251,15 @@
       preload="metadata" hidden></video>
     <p id="flow-preview-prompt" class="muted small"></p>
   </dialog>
+  <dialog id="flow-video-prompt-dialog" class="dialog flow-video-prompt-dialog" aria-labelledby="flow-video-prompt-title">
+    <div class="dialog-heading">
+      <h2 id="flow-video-prompt-title">Prompt video</h2>
+      <form method="dialog">
+        <button class="icon-button" aria-label="Đóng"><svg class="icon" aria-hidden="true"><use href="#i-close" /></svg></button>
+      </form>
+    </div>
+    <pre id="flow-video-prompt-text" tabindex="0"></pre>
+  </dialog>
   <dialog id="choose-flow-project-dialog" class="dialog confirm-dialog" aria-labelledby="choose-flow-project-title">
     <div class="dialog-heading">
       <h2 id="choose-flow-project-title">Dùng làm tham chiếu video</h2>
@@ -1251,6 +1291,26 @@
         <button id="flow-phone-usb-send" type="submit" class="button primary" disabled>Gửi video</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="flow-phone-wifi-dialog" class="dialog confirm-dialog" aria-labelledby="flow-phone-wifi-title">
+    <div class="dialog-heading">
+      <h2 id="flow-phone-wifi-title">Gửi video qua Wi-Fi</h2>
+    </div>
+    <p class="muted small">Dùng camera điện thoại quét mã để tải video. Điện thoại và máy tính cần cùng mạng nội bộ.</p>
+    <div id="flow-phone-wifi-network-field" hidden>
+      <label for="flow-phone-wifi-network">Mạng kết nối</label>
+      <select id="flow-phone-wifi-network"></select>
+    </div>
+    <div id="flow-phone-wifi-preview" hidden>
+      <img id="flow-phone-wifi-qr" class="flow-phone-wifi-qr" alt="Mã QR tải video xuống điện thoại">
+      <p id="flow-phone-wifi-expiry" class="muted small"></p>
+    </div>
+    <div id="flow-phone-wifi-status" role="status" aria-live="polite"></div>
+    <div class="dialog-footer">
+      <button type="button" class="button secondary" data-close="flow-phone-wifi-dialog">Đóng</button>
+      <button type="button" id="flow-phone-wifi-refresh" class="button secondary">Tạo mã mới</button>
+      <button type="button" id="flow-phone-wifi-copy" class="button primary" disabled>Sao chép liên kết</button>
+    </div>
   </dialog>
   <dialog id="flow-gpt-picker-dialog" class="dialog preview-dialog" aria-labelledby="flow-gpt-picker-title">
     <div class="dialog-heading">

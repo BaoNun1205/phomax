@@ -3,6 +3,9 @@ import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promise
 import path from 'node:path';
 import { RATIOS } from './protocol.js';
 import { BOT_MODEL, decodeMessageImages } from './bots.js';
+import { capacityScaleGuidance, productScaleRules } from './sales-visual-filter.js';
+import { videoDialogueWordCount } from '../public/compose.js';
+export { productScaleRules };
 
 const masterName = 'MASTER_TVC_BACKGROUND_THEO_SAN_PHAM.md';
 const templatesName = 'DANH_SACH_MAU_VIDEO_1.md';
@@ -10,6 +13,24 @@ export const videoReferences = [[1, 2, 3], [1, 4, 5], [1, 6, 7]];
 const physicalScaleLock = 'Kích thước thật là ưu tiên cao nhất khi bố trí sản phẩm trong khung hình. Khi có người cầm, tái hiện đúng tỷ lệ chiều dài, bề ngang và độ dày so với lòng bàn tay, ngón tay và độ mở của tay, theo ảnh gốc hoặc kết luận kích thước. Giữ kiểu cầm và số tay cần dùng đúng với kích thước thật. Không phóng to sản phẩm, thu nhỏ bàn tay hoặc đưa riêng sản phẩm sát ống kính để làm nó trông to hơn. Khi cần cảnh cận, giữ bàn tay và sản phẩm trong cùng khung cận. Chỉ dùng số đo để dựng hình, không chèn chú thích số đo vào khung hình.';
 const imageScaleLock = 'Giữ đúng tỷ lệ kích thước sản phẩm so với bàn tay và đồ vật xung quanh; không phóng to sản phẩm hoặc thu nhỏ bàn tay, không chèn chú thích số đo lên hình.';
 const videoScaleLine = 'Khóa tỷ lệ: Giữ nguyên kích thước, màu sắc và cấu tạo sản phẩm theo từng ảnh gốc; không phóng to, thu nhỏ hay tự vẽ lại sản phẩm.';
+const videoReferenceIsolation = ' Mỗi shot chỉ dùng ảnh đã gán cho shot đó. Giữ nguyên tỷ lệ với bàn tay và trạng thái cầm, đeo hoặc đặt đúng như ảnh của shot, kể cả khi máy tiến gần. Đổi trạng thái chỉ tại điểm cắt sang ảnh tiếp theo.';
+
+export function withSalesVideoScale(prompt, product, references) {
+  const evidence = references.map(index => product.items?.[index - 1]?.visualPlan?.variant?.scales ?? []);
+  const scaleText = scales => [...new Set(scales.map(({ text }) => text))].sort().join(', ');
+  const measures = evidence.map(scales => scaleText(scales.filter(({ kind }) => kind === 'description' || kind === 'image')));
+  const shared = measures[0] && measures.every(value => value === measures[0]);
+  const scale = shared
+    ? videoScaleLine.replace('kích thước,', () => `kích thước ${measures[0].replace(/^kích thước(?: toàn bộ)?\s+/iu, '')} của sản phẩm,`)
+    : videoScaleLine + measures.map((value, index) => value ? ` ẢNH ${index + 1} giữ đúng ${value}.` : '').join('');
+  const estimates = evidence.map((scales, index) => {
+    const text = scaleText(scales.filter(({ kind }) => kind === 'hand' || kind === 'capacity'));
+    return text ? ` ẢNH ${index + 1} đối chiếu tỷ lệ theo ${text}.` : '';
+  }).join('');
+  const capacity = evidence.some(scales => scales.some(({ kind }) => kind === 'capacity')) ? ` ${capacityScaleGuidance}.` : '';
+  return prompt.replace(/^Khóa tỷ lệ: Giữ nguyên kích thước[^\r\n]*theo từng ảnh gốc; không phóng to, thu nhỏ hay tự vẽ lại sản phẩm\.[^\r\n]*$/mu, line =>
+    scale + estimates + capacity + (measures.some(Boolean) || estimates || line.includes(videoReferenceIsolation) ? videoReferenceIsolation : ''));
+}
 
 function cleanScaleCitations(scale) {
   if (typeof scale !== 'string' || !scale.trim()) return '';
@@ -34,13 +55,6 @@ function cleanScaleCitations(scale) {
   text = text[0].toUpperCase() + text.slice(1);
   return /[.!?]$/u.test(text) ? text : `${text}.`;
 }
-
-export const productScaleRules = [
-  'Đọc tất cả ảnh gốc. Ảnh cầm sản phẩm thật là chuẩn trực quan cho tỷ lệ với tay và kiểu cầm. Đối chiếu với số đo có sẵn trong ảnh hoặc mô tả của đúng biến thể. Phân biệt sản phẩm với bao bì, thùng hàng và khung ảnh.',
-  'Nếu thiếu ảnh cầm tay, suy ra tương quan với bàn tay từ số đo có sẵn. Nếu cũng thiếu số đo, ước lượng theo vật có kích thước quen thuộc ở cùng độ sâu trong ảnh, có xét phối cảnh. Mô tả sản phẩm chiếm phần nào của lòng bàn tay, nhô ra bao nhiêu so với các ngón hoặc cần hai tay để đỡ. Chỉ nêu những đặc điểm có căn cứ.',
-  'Dùng mô tả tương quan với bàn tay để giữ kích thước nhất quán. Có thể ghi số đo sẵn có làm căn cứ nội bộ. Nếu thiếu mốc đáng tin, giữ tương quan quan sát được, ghi rõ là ước lượng và tránh phóng đại.',
-  `Dùng một kết luận kích thước chung cho cả 7 ảnh và 3 video. ${physicalScaleLock}`
-];
 
 export function withProductScale(prompt, scale, video = false) {
   const base = prompt.replace(/\n\nKhóa kích thước sản phẩm: [^\r\n]*$/u, '');
@@ -214,19 +228,25 @@ const kolIdentity = 'Giữ nguyên khuôn mặt, tuổi thể hiện, vóc dáng
 const kolOutfit = 'Chọn trang phục KOL phù hợp với ngành hàng, cách sử dụng sản phẩm và bối cảnh đã chọn. Trang phục gọn gàng, tự nhiên, giữ sản phẩm nổi bật. Ví dụ đồ thể thao khi giới thiệu dụng cụ tập, áo gọn và tạp dề khi thao tác với dụng cụ bếp, đồ bảo hộ phù hợp khi vào khu sản xuất cần bảo hộ. Nếu có nền Tết, thể hiện Tết qua phần trang trí bối cảnh.';
 export const kolOutfitGuidance = `\nTRANG PHỤC PROMPT ẢNH 1: ${kolOutfit} Ghi rõ kiểu trang phục và màu phù hợp vào prompt ảnh 1. Áp dụng quy tắc này cho mọi mục mô tả trang phục, ưu tiên hơn tài liệu nguồn và prompt cũ.`;
 
+const kolBackgrounds = {
+  default: 'KOL đứng trong gian hàng livestream hoặc không gian trưng bày chuyên nghiệp, chọn nội thất, đạo cụ và ánh sáng phù hợp với chính loại sản phẩm như hướng dẫn hiện tại.',
+  product: 'KOL giới thiệu sản phẩm ngay tại nơi sản phẩm được dùng trong thực tế. Dựng đúng địa điểm cụ thể đã chọn trong prompt. Thể hiện môi trường qua bề mặt, ánh sáng và vài chi tiết đặc trưng có thật ở nơi đó. Giữ rõ khuôn mặt KOL và sản phẩm. Tránh biến địa điểm thành gian livestream, showroom hay phông chụp.',
+  factory: 'KOL đứng bên trong xưởng sản xuất của chính loại sản phẩm đang cầm, tại lối đi hoặc khu vực giới thiệu cạnh chuyền. Lấy ảnh và mô tả sản phẩm làm căn cứ chọn công đoạn, vật liệu và máy móc. Trong cùng khung hình, ở trung hoặc hậu cảnh phải thấy rõ công nhân đang trực tiếp làm ra sản phẩm hoặc dây chuyền đang vận hành với sản phẩm đó. Bố cục có chiều sâu và cho thấy KOL đang đứng ngay tại khu sản xuất, tránh biến xưởng thành kho chứa hàng, showroom hay phông trang trí. Khuôn mặt và sản phẩm trên tay KOL vẫn rõ.'
+};
+
 function kolBackground({ background, tet }) {
-  const factory = background === 'factory';
-  const scene = factory
-    ? 'KOL đứng bên trong xưởng sản xuất của chính loại sản phẩm đang cầm, tại lối đi hoặc khu vực giới thiệu cạnh chuyền. Lấy ảnh và mô tả sản phẩm làm căn cứ chọn công đoạn, vật liệu và máy móc. Trong cùng khung hình, ở trung hoặc hậu cảnh phải thấy rõ công nhân đang trực tiếp làm ra sản phẩm hoặc dây chuyền đang vận hành với sản phẩm đó. Bố cục có chiều sâu và cho thấy KOL đang đứng ngay tại khu sản xuất, tránh biến xưởng thành kho chứa hàng, showroom hay phông trang trí. Khuôn mặt và sản phẩm trên tay KOL vẫn rõ.'
-    : 'KOL đứng trong gian hàng livestream hoặc không gian trưng bày chuyên nghiệp, chọn nội thất, đạo cụ và ánh sáng phù hợp với chính loại sản phẩm như hướng dẫn hiện tại.';
+  const scene = Object.hasOwn(kolBackgrounds, background) ? kolBackgrounds[background] : kolBackgrounds.default;
   const decoration = tet
-    ? `Giữ nguyên không gian này và bổ sung hoa mai hoặc đào, đèn lồng và điểm nhấn đỏ vàng ở trung hoặc hậu cảnh. ${factory ? 'Đặt đồ trang trí bên lối đi, trên cột hoặc gần cửa, chừa tầm nhìn vào công nhân và dây chuyền.' : 'Đặt trang trí sau KOL, chừa tầm nhìn vào người và sản phẩm.'}`
+    ? `Giữ nguyên không gian này và bổ sung hoa mai hoặc đào, đèn lồng và điểm nhấn đỏ vàng ở trung hoặc hậu cảnh. ${background === 'factory' ? 'Đặt đồ trang trí bên lối đi, trên cột hoặc gần cửa, chừa tầm nhìn vào công nhân và dây chuyền.' : 'Đặt trang trí sau KOL, chừa tầm nhìn vào người và sản phẩm.'}`
     : 'Dùng cách bài trí thường ngày của không gian này, không thêm trang trí Tết.';
   return `${scene} ${decoration}`;
 }
 
 export function kolBackgroundGuidance(product) {
-  return `\nNỀN ĐÃ CHỌN CHO PROMPT ẢNH 1: ${kolBackground(product)} Viết bối cảnh này cụ thể trong các mục A, C, E, F của ảnh KOL. Lựa chọn này được ưu tiên khi quy tắc về nền hoặc nhận diện Tết trong tài liệu nguồn hay mô tả sản phẩm khác với nó. Sáu cảnh trám dùng bối cảnh riêng theo công dụng sản phẩm.`;
+  const setting = product.background === 'product'
+    ? ' Dựa trên công dụng trong mô tả hoặc kết quả đầu lọc và ảnh nguồn, chọn một địa điểm sử dụng cụ thể. Ví dụ, đèn cắm trại đặt ở khu cắm trại ngoài trời, dụng cụ chăm hoa ở vườn hoa, dụng cụ bếp ở bếp gia đình. Chỉ dùng bối cảnh trong ảnh nguồn khi ảnh đó thể hiện nơi sử dụng thực tế. Nếu có nhiều nơi phù hợp, chọn nơi gắn với công dụng chính và có căn cứ rõ nhất.'
+    : '';
+  return `\nNỀN ĐÃ CHỌN CHO PROMPT ẢNH 1: ${kolBackground(product)}${setting} Viết bối cảnh này cụ thể trong các mục A, C, E, F của ảnh KOL. Lựa chọn này được ưu tiên khi quy tắc về nền hoặc nhận diện Tết trong tài liệu nguồn hay mô tả sản phẩm khác với nó. Sáu cảnh trám dùng bối cảnh riêng theo công dụng sản phẩm.`;
 }
 
 export function withKolBackground(prompt, product) {
@@ -298,7 +318,7 @@ function formatPriceNumber(amount, withUnit) {
 }
 
 export function priceVoice(master, templateFile, price) {
-  const voice = `${master}\n${templateFile}`.match(/^>\s*(Giá không phải \{GIÁ_1\}[^\r\n]+)$/mu)?.[1];
+  const voice = `${master}\n${templateFile}`.match(/^>\s*Giá(?: ở đây)? (không phải \{GIÁ_1\}[^\r\n]+)$/mu)?.[1];
   if (!voice || new Set([...voice.matchAll(/\{GIÁ_([1-5])\}/gu)].map(match => match[1])).size !== 5) throw new Error('Tài liệu thiếu câu thoại giá chứa đủ năm biến GIÁ_1 đến GIÁ_5.');
   const scale = 10 ** Math.max(0, Math.floor(Math.log10(Math.max(price, 1))) - 5);
   const amounts = new Array(5);
@@ -308,7 +328,7 @@ export function priceVoice(master, templateFile, price) {
     const step = (prev < 100_000 * scale ? 10_000 : 100_000) * scale;
     amounts[i] = (Math.floor(prev / step) + 1) * step;
   }
-  return voice.replace(/\{GIÁ_([1-5])\}/gu, (_, index) => {
+  return `Giá ở đây ${voice}`.replace(/\{GIÁ_([1-5])\}/gu, (_, index) => {
     const slot = Number(index);
     return formatPriceNumber(amounts[slot - 1], [2, 4, 5].includes(slot));
   });
@@ -323,10 +343,10 @@ const videoOneExtendedWordLimits = new Map([[3, 55], [9, 55]]);
 export function getVideoOneWordLimit(templateIndex) {
   return videoOneExtendedWordLimits.get(Number(templateIndex)) ?? videoOneWordLimit;
 }
-const kolDelivery = 'CÁCH NÓI CỦA KOL: KOL trong ảnh 1 nói tiếng Việt như đang review sản phẩm trực tiếp với người xem. Giọng nữ sáng, tông trung hơi cao, thân thiện, có độ lên xuống tự nhiên như khi trò chuyện. Nói theo cụm ý, nhấn nhẹ vào lợi ích chính và ngắt hơi ngắn giữa các cụm. Ở cảnh trám, tiếp tục bằng đúng chất giọng và nhịp nói của KOL.';
-
+const videoVoiceLine = 'Giọng nữ tiếng Việt sáng, cao vừa, lên xuống rõ theo cụm ý.';
+const kolDelivery = `CÁCH NÓI CỦA KOL: KOL trong ảnh 1 nói như đang review sản phẩm trực tiếp với người xem. ${videoVoiceLine} Nhấn nhẹ vào lợi ích chính và ngắt hơi ngắn giữa các cụm. Ở cảnh trám, tiếp tục bằng đúng chất giọng và nhịp nói của KOL.`;
 const videoDefaultVoiceLine = 'KOL nói một lần bằng tiếng Việt với giọng nữ sáng, tự nhiên.';
-const videoReviewVoiceLine = 'KOL nói một lần bằng tiếng Việt với giọng review nữ sáng, tự nhiên, gần gũi.';
+const legacyVideoVoiceLine = /^KOL nói một lần bằng tiếng Việt với giọng (?:nữ sáng, tự nhiên|review nữ sáng, tự nhiên, gần gũi)\./mu;
 const videoDefaultDelivery = 'Nói rõ theo cụm ý và ngắt hơi ngắn.';
 const videoReviewDelivery = 'Nói theo nhịp review tự nhiên, rõ theo cụm ý và ngắt hơi ngắn.';
 
@@ -335,7 +355,7 @@ export function withSalesVideoVoice(prompt, index, product) {
     if (index === 3) {
       return prompt.replace(
         `${videoDefaultVoiceLine} ${videoDefaultDelivery}`,
-        `${videoReviewVoiceLine} ${videoReviewDelivery}`
+        `${videoVoiceLine} ${videoReviewDelivery}`
       );
     }
     if (index !== 2) return prompt;
@@ -358,9 +378,11 @@ function featureVoice(master, templateFile) {
   return voice;
 }
 
+const videoThreeWordsAtTenSeconds = 47;
+
 function featureDialogueGuidance(duration) {
-  const target = Math.round(duration * 4.5);
-  return `Video 3 giữ nguyên mẫu gồm năm tính năng hoặc đặc điểm khác nhau và một công dụng hoặc đối tượng sử dụng, cùng dấu câu và các từ “Thêm”, “dùng cho”. Nhắm khoảng ${target} tiếng cho clip ${duration} giây. Ước lượng theo cách KOL đọc thành tiếng, kể cả số, đơn vị và chữ viết tắt. Mỗi ý là một cụm đủ nghĩa. Lược các ý lặp, lời đệm và tính từ chung chung trước. Dựa vào mô tả sản phẩm và chi tiết thật sự nhìn thấy trong ảnh. Khi dữ kiện ít, ưu tiên câu tự nhiên và có căn cứ. Không bịa công dụng, thêm hook, CTA hay lời kết để kéo dài câu.`;
+  const length = duration === 10 ? `Viết đúng ${videoThreeWordsAtTenSeconds}` : `Nhắm khoảng ${Math.round(duration * videoThreeWordsAtTenSeconds / 10)}`;
+  return `Video 3 giữ nguyên chữ và dấu câu cố định trong mẫu. Điền năm tính năng hoặc đặc điểm khác nhau và một công dụng hoặc đối tượng sử dụng. ${length} từ đếm theo khoảng trắng cho clip ${duration} giây, tính cả cụm chốt. Ước lượng nhịp nói theo cách KOL đọc thành tiếng, kể cả số, đơn vị và chữ viết tắt. Mỗi ý là một cụm đủ nghĩa. Lược các ý lặp, lời đệm và tính từ chung chung trước. Dựa vào mô tả sản phẩm và chi tiết thật sự nhìn thấy trong ảnh. Khi dữ kiện ít, ưu tiên câu tự nhiên và có căn cứ. Không bịa công dụng hay thêm lời ngoài mẫu.`;
 }
 
 const productReferenceGuidance = 'Người dùng có thể gửi tối đa 7 ảnh sản phẩm. Đối chiếu kỹ góc chụp, vật liệu, màu sắc, cấu tạo, kích thước và thao tác trong các ảnh với mô tả; khi có nhiều biến thể, chỉ bám đúng biến thể được mô tả. Trong mục B của mỗi prompt, viết “Ảnh tham chiếu bắt buộc: ẢNH 3 và ẢNH 2.” theo đúng số ảnh sản phẩm cần cho cảnh. Kết thúc danh sách bằng dấu chấm rồi mới mô tả vai trò. Chỉ gọi ảnh theo số gốc đã liệt kê trong mục B ở tất cả các mục A–F. Gọi ảnh KOL là “ảnh KOL tham chiếu”. Viết mỗi prompt cô đọng, giàu tín hiệu thị giác (khoảng 1.200–2.200 ký tự), tập trung trực tiếp vào ảnh tĩnh cần tạo; KHÔNG viết câu giải thích mục đích video AI (như “để sau này quay/lia camera/làm video AI”), chỉ cần đặt bố cục thoáng và chừa khoảng không biên khung hợp lý. Với ảnh trám 2, 3, 5, 6 và 7 (đặc biệt cảnh 3 Sử dụng thực tế và cảnh 5 Ứng dụng khác), ưu tiên góc trung cận để chính sản phẩm là tâm điểm nổi bật (chiếm khoảng 25–35% vùng trọng tâm khung hình), hạn chế đạo cụ phụ hoặc màu nền quá rực lấn át sản phẩm. Sáu cảnh trám phải có ánh sáng có hướng, rim light mảnh tách khối và độ bóng/phản chiếu tự nhiên trên chất liệu, đồng thời tách lớp tiền cảnh–trung cảnh–hậu cảnh có chiều sâu và bokeh dịu (tránh tường phẳng lì hoặc ánh sáng phẳng đều, nhất là cảnh 2 Trưng bày). Tuyệt đối không vẽ VFX đồ họa giả (tia sáng, hạt lấp lánh, hào quang neon, khói lửa giả) vào ảnh tĩnh.';
@@ -368,6 +390,14 @@ const fullProductCloseUpGuidance = '\n\nPROMPT ẢNH 4 — CẬN CẢNH TOÀN B�
 
 const videoShotImages = [1, 2, 1, 3];
 const videoShotBoundaries = [0, 2, 5, 7, 10];
+const videoShotPrefix = /^([1-4])\. (?:\[(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)s\] )?(?=ẢNH [1-3](?: \(KOL\))?\.)/gm;
+const timedShotLine = /^([1-4])\. \[[^\]\r\n]+\] ẢNH [1-3](?: \(KOL\))?\.[^\r\n]*$/gm;
+const fullDialogueLabel = 'Lời thoại nguyên văn để đối chiếu (không đọc phần này): ';
+const dialogueRhythmLine = /^Nhịp lời thoại — [^\r\n]*\r?\n/mu;
+const continuousDialogueRule = 'Cùng giọng đó tiếp tục thuyết minh qua cảnh trám.';
+const timedDialogueRule = 'Chỉ phát đoạn thoại ghi trong từng shot, đúng mốc giây và theo thứ tự. Dùng cùng một chất giọng. Mỗi đoạn đọc một lần, giữ nguyên từng chữ.';
+const legacyLipSync = 'KOL khớp môi theo lời thoại đang phát.';
+const timedLipSync = 'KOL khớp môi với đoạn thoại của shot này.';
 const legacyVideoLocks = [
   'Giữ nguyên kiểu dáng, kích thước tương đối, màu và số lượng bộ phận theo ảnh của từng cảnh. Khi mô tả khác ảnh đã gán, bám ảnh.',
   'Mỗi shot dùng đúng ảnh được gán. Giữ nguyên sản phẩm trong ảnh tham chiếu của shot.'
@@ -423,18 +453,17 @@ function cutawayDirection({ camera, vfx }, defaults = []) {
 
 export function withSalesVideoTimecodes(prompt, duration) {
   if (!Number.isInteger(duration) || duration < 1 || !prompt.includes('Cắt thẳng theo thứ tự:')) return prompt;
-  const shotPrefix = /^([1-4])\. (?:\[(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)s\] )?(?=ẢNH [1-3](?: \(KOL\))?\.)/gm;
-  const shots = [...prompt.matchAll(shotPrefix)];
+  const shots = [...prompt.matchAll(videoShotPrefix)];
   if (shots.map(shot => shot[1]).join('') !== '1234') return prompt;
   if (Number(shots[3][3]) === duration && shots.every(([, , start, end], index) =>
     Number(start) === (index ? Number(shots[index - 1][3]) : 0) && Number(end) > Number(start))) return prompt;
 
   const boundaries = videoShotBoundaries.map(second => second * duration / 10);
-  return prompt.replace(shotPrefix, (_, shot) => `${shot}. [${boundaries[shot - 1]}-${boundaries[shot]}s] `);
+  return prompt.replace(videoShotPrefix, (_, shot) => `${shot}. [${boundaries[shot - 1]}-${boundaries[shot]}s] `);
 }
 
 export function formatSalesVideoPrompt(prompt, duration, savedScript) {
-  const timed = withSalesVideoTimecodes(prompt, duration);
+  const timed = withSalesVideoTimecodes(restoreSalesDialogue(prompt), duration);
   const needsLook = legacyVideoLocks.some(lock => timed.startsWith(lock));
   if (!timed.includes('Cắt thẳng theo thứ tự:') || (!needsLook && !timed.startsWith(videoLook))) return timed;
   const referenceOnly = timed.replace(legacyVideoLook, videoLook).split('\n')
@@ -476,6 +505,8 @@ export function formatSalesVideoPrompt(prompt, duration, savedScript) {
       withAudio = `${withAudio.trimEnd()}\n\n${videoScaleLine}`;
     }
   }
+  withAudio = withAudio.replace(legacyVideoVoiceLine, videoVoiceLine)
+    .replace(/Đọc nhanh, rõ chữ và ngắt hơi ngắn để nói trọn câu trong \d+ giây\./gu, videoDefaultDelivery);
   return needsLook ? `${videoLook}\n\n${withAudio}` : withAudio;
 }
 
@@ -489,75 +520,75 @@ export function refreshSavedSalesVideoPrompts(product) {
   }
   for (const video of product.videos ?? []) {
     const savedScript = oldItems.find(item => item?.index === video.index);
-    video.prompt = formatSalesVideoPrompt(withSalesVideoVoice(video.prompt, video.index, product), product.settings.duration, savedScript);
+    const prompt = formatSalesVideoPrompt(withSalesVideoVoice(video.prompt, video.index, product), product.settings.duration, savedScript);
+    video.prompt = withSalesVideoScale(prompt, product, video.references ?? videoReferences[video.index - 1] ?? []);
   }
 }
 
-function videoOneBudget(template) {
-  const wordLimit = getVideoOneWordLimit(template.index);
-  const slots = template.voice.match(dialogueSlotPattern) ?? [];
-  const fixedWords = template.voice.replace(dialogueSlotPattern, 'BIEN').trim().split(/\s+/u).length - slots.length;
-  return { wordLimit, slotCount: slots.length, fixedWords, remainingWords: wordLimit - fixedWords };
+function dialogueBudget(voice, wordLimit) {
+  const fields = voice.match(dialogueSlotPattern) ?? [];
+  const fixedWords = voice.replace(dialogueSlotPattern, 'BIEN').trim().split(/\s+/u).length - fields.length;
+  return { wordLimit, fields, fixedWords, remainingWords: wordLimit - fixedWords };
 }
 
 function exactVideoOneLength(product) {
   return Number(product.template.index) === 15 && product.settings.duration === 10;
 }
 
-function salesVideoPayload(product, refs) {
+function salesVideoPayload(product, refs, profile, onlyIndex) {
   const { source, settings, template } = product;
-  const { wordLimit, slotCount, fixedWords, remainingWords } = videoOneBudget(template);
-  if (remainingWords < slotCount) throw new Error(`Mẫu thoại Video 1 vượt ngân sách ${wordLimit} từ sau khi điền biến.`);
+  const { wordLimit, fields, fixedWords, remainingWords } = dialogueBudget(template.voice, getVideoOneWordLimit(template.index));
+  if (remainingWords < fields.length) throw new Error(`Mẫu thoại Video 1 vượt ngân sách ${wordLimit} từ sau khi điền biến.`);
   const exact = exactVideoOneLength(product);
-  const slotGuidance = slotCount
-    ? `Mẫu có ${fixedWords} từ cố định. Điền tổng ${exact ? 'đúng' : 'tối đa'} ${remainingWords} từ vào các ô biến. Dùng tên sản phẩm đầy đủ và công dụng có căn cứ.${exact ? ' Viết rõ từng tiếng cách nhau bằng khoảng trắng, ví dụ “bật tắt”.' : ''}`
+  const slotGuidance = fields.length
+    ? `Video 1 bắt buộc có mảng slots gồm đúng ${fields.length} chuỗi theo thứ tự ${fields.join(', ')}. Mỗi chuỗi chỉ chứa cụm thay thế cho một ô. Bỏ tên ô, dấu ngoặc và phần câu cố định. Mẫu có ${fixedWords} từ cố định. Điền tổng ${exact ? 'đúng' : 'tối đa'} ${remainingWords} từ vào các ô biến. Dùng tên sản phẩm đủ để nhận diện và đặc điểm có căn cứ. Rút gọn tên nếu cần để điền đủ các ô.${exact ? ' Viết rõ từng tiếng cách nhau bằng khoảng trắng, ví dụ “bật tắt”.' : ''}`
     : 'Dùng slots rỗng cho mẫu đã đầy đủ lời thoại.';
+  const scriptRequest = onlyIndex === undefined
+    ? 'Soạn ba kịch bản TVC bằng tiếng Việt cho Google Flow Ingredients từ 7 ảnh kết quả đính kèm. Chỉ trả JSON thuần với khóa videoPrompts, gồm đúng ba mục index 1–3.'
+    : `Soạn lại kịch bản Video ${onlyIndex} bằng tiếng Việt cho Google Flow Ingredients từ các ảnh kết quả đính kèm. Chỉ trả JSON thuần với khóa videoPrompts, gồm đúng một mục có index ${onlyIndex}. Chỉ áp dụng quy tắc dành cho Video ${onlyIndex}.`;
   return {
     model: BOT_MODEL, reasoning: { effort: 'low' }, store: false, stream: true,
-    instructions: `Soạn ba kịch bản TVC bằng tiếng Việt cho Google Flow Ingredients từ 7 ảnh kết quả đính kèm. Chỉ trả JSON thuần với khóa videoPrompts, gồm đúng ba mục index 1–3. Mỗi mục có cinematography dạng [{"action":"…","camera":"…","vfx":["…"]},{"action":"…","camera":"…","vfx":["…"]}]. Thêm trường slots dạng ["…"] cho Video 1, và trường dialogue dạng chuỗi cho Video 2 và 3.
+    instructions: `${scriptRequest} Mỗi mục có cinematography dạng [{"action":"…","camera":"…","vfx":["…"]},{"action":"…","camera":"…","vfx":["…"]}]. Dùng trường slots cho Video 1 và trường dialogue dạng chuỗi cho Video 2 và 3.
 - Bốn shot luôn lần lượt là KOL (ẢNH 1), cảnh trám (ẢNH 2), KOL (ẢNH 1), cảnh trám (ẢNH 3). Ứng dụng tự viết chuyển động của KOL và câu mở bằng đúng ảnh. Chỉ viết hai cảnh trám trong cinematography. Mục đầu dùng đúng ẢNH 2 của video cho shot 2. Mục sau dùng đúng ẢNH 3 của video cho shot 4.
-- Mỗi action tối đa 160 ký tự. Chỉ gọi chung là “sản phẩm” hoặc “các sản phẩm” kèm số lượng đúng với ảnh (ví dụ: “ba sản phẩm trên mặt bàn giữ nguyên vị trí”, “bàn tay giữ sản phẩm thao tác nhẹ nhàng như trong ảnh”); tuyệt đối không mô tả hình dáng, màu sắc từng phần hay gọi tên bộ phận cấu tạo của sản phẩm trong shot. Giữ nguyên tương tác bàn tay/bối cảnh có sẵn trong ảnh và chỉ ghi chuyển động tự nhiên tiếp nối từ khung đầu; với cảnh tĩnh, ghi sản phẩm đứng yên đúng vị trí và tạo nhịp bằng máy quay cùng ánh sáng. Tránh dẫn về cảnh KOL hay mô tả ngoại hình dài dòng.
+- Mỗi action tối đa 160 ký tự. Gọi chung là “sản phẩm” hoặc “các sản phẩm” và giữ đúng số lượng. Dùng action của đầu lọc theo đúng ảnh từng shot. Giữ trạng thái và điểm giữ nhìn thấy trong contact của cảnh. Nếu contact hoặc action rỗng, giữ sản phẩm và tay tại chỗ, chỉ tạo nhịp bằng máy quay và ánh sáng. Không lấy tư thế từ shot khác hay tả lại hình dáng, cấu tạo, màu và số đo. Bỏ từ quảng cáo kích thước cả trong lời thoại tự điền.
 - Mỗi shot phải giữ chính sản phẩm làm tâm điểm; CẤM chuyển nét hoặc lia máy rời bỏ sản phẩm sang bàn tay hay đạo cụ phụ (như đĩa, trái cây). Camera tối đa 260 ký tự. Mô tả cú máy TVC mượt mà bằng hướng, tốc độ, độ sâu chuyển nét (chuyển nét dịu từ tiền cảnh vào toàn bộ sản phẩm hoặc giữ nét sắc sảo trên tổng thể sản phẩm) rồi hãm êm, dừng giữ hình một nhịp. Không chốt nét vào bộ phận riêng lẻ; tránh đổi góc mạnh, lộ mặt khuất và cắt thêm cảnh.
 - Shot 2 dùng cú tiến chéo êm hoặc trượt ngang mượt vào tổng thể sản phẩm rồi hãm êm, giữ nét sắc sảo trên toàn bộ sản phẩm ở tâm khung và dừng giữ hình một nhịp. Shot 4 dùng hướng máy khác shot 2, bám theo nhịp chuyển động gắn với sản phẩm hoặc lướt ngang êm giữ trọn sản phẩm sắc nét ở tâm khung rồi dừng hình một nhịp.
 - Viết 2 VFX ánh sáng điện ảnh khác nhau cho mỗi shot trám, tối đa 140 ký tự mỗi hiệu ứng. Mỗi VFX phải có diễn biến nhìn thấy rõ sau khung đầu, gắn với cú máy, lấy nét hoặc thao tác để cảnh quay nổi khối cao cấp. Shot 2 dùng light sweep mềm trượt qua tổng thể bề mặt sản phẩm theo cú máy, kèm điểm nhấn phản sáng dịu xuất hiện rồi tắt êm. Shot 4 dùng biến đổi rim light tách viền, độ sáng hoặc ánh phản chiếu theo thao tác, kèm điểm glint mảnh ngắn khi máy dừng nét. Chỉ mô tả hiệu ứng lên bề mặt, đường viền hoặc tổng thể sản phẩm theo từng nhịp của shot (không gọi tên bộ phận cấu tạo). Dùng nguồn sáng tự nhiên phù hợp với ảnh, giữ màu thật và chi tiết nhãn; tránh vạch trắng cứng, viền neon, đồ họa phủ lên sản phẩm và hiệu ứng chuyển cảnh. Ứng dụng tự ghi timecode, cắt thẳng và cách phát lời thoại.
-- Video 1 trả nội dung của ${slotCount} ô biến theo thứ tự trong slots. Ứng dụng ghép vào nguyên văn mẫu. Toàn câu ${exact ? 'đúng' : 'tối đa'} ${wordLimit} từ đếm theo khoảng trắng, vừa nhịp đọc nhanh và rõ trong ${settings.duration} giây. ${slotGuidance} Video 2 để dialogue rỗng vì ứng dụng đã có câu thoại giá. ${featureDialogueGuidance(settings.duration)} Mỗi ô biến hoặc lời thoại là một dòng, không bọc thêm ngoặc kép.
+- ${slotGuidance} Ứng dụng ghép các ô Video 1 vào nguyên văn mẫu. Toàn câu ${exact ? 'đúng' : 'tối đa'} ${wordLimit} từ đếm theo khoảng trắng, vừa nhịp đọc rõ ràng, tự nhiên trong ${settings.duration} giây. Video 2 để dialogue rỗng vì ứng dụng đã có câu thoại giá. ${featureDialogueGuidance(settings.duration)} Mỗi ô biến hoặc lời thoại là một dòng, không bọc thêm ngoặc kép.
 - Xuất đúng các trường trên, không chèn tiêu đề, thông số, mốc giây hay phần giải thích.`,
     input: [{ role: 'user', content: [
-      { type: 'input_text', text: `Sản phẩm: ${product.name}\nMô tả: ${product.description}\nThời lượng: ${settings.duration} giây mỗi video.\nẢnh kết quả đính kèm theo thứ tự 1–7. Video 1 dùng ảnh ${videoReferences[0].join(', ')}. Video 2 dùng ảnh ${videoReferences[1].join(', ')}. Video 3 dùng ảnh ${videoReferences[2].join(', ')}. Đánh số lại từ 1 đến 3 trong từng video.` },
+      { type: 'input_text', text: `Thời lượng: ${settings.duration} giây mỗi video.\nẢnh kết quả đính kèm theo thứ tự 1–7. Video 1 dùng ảnh ${videoReferences[0].join(', ')}. Video 2 dùng ảnh ${videoReferences[1].join(', ')}. Video 3 dùng ảnh ${videoReferences[2].join(', ')}. Đánh số lại từ 1 đến 3 trong từng video.\nĐầu lọc cung cấp name và facts chỉ để điền lời thoại, scenes theo số ảnh kết quả để khóa trạng thái từng shot:\n${JSON.stringify(profile)}` },
       { type: 'input_text', text: `Mẫu thoại Video 1: ${template.voice}\nMẫu thoại Video 3: ${featureVoice(source.master, source.templateFile)}` },
       ...refs.map(image_url => ({ type: 'input_image', image_url }))
     ] }]
   };
 }
 
-export function salesPayload(product, refs, stage, revisions) {
-  if (stage === 'video') return salesVideoPayload(product, refs);
+export function salesPayload(product, refs, stage, revisions, profile, onlyIndex) {
+  if (stage === 'video') return salesVideoPayload(product, refs, profile, onlyIndex);
   const { source, settings, price } = product;
   const instructions = revisions
     ? 'Viết lại prompt ảnh theo từng yêu cầu chỉnh sửa của người dùng. Chỉ trả JSON thuần {"imagePrompts":[{"index":1,"prompt":"Prompt ảnh đã viết lại"}]}. Trả đúng các số thứ tự cần chỉnh theo thứ tự được gửi. Áp dụng yêu cầu vào các mục liên quan trong prompt, giữ cấu trúc A–F, tỷ lệ khung hình và khóa ảnh tham chiếu nguyên văn trong mục B. Nếu yêu cầu đổi nền KOL, cập nhật cả đoạn “Bối cảnh KOL đã chọn” cho khớp nền mới. Với ảnh trám 2–7, bỏ chỉ dẫn trong prompt cũ về việc chuẩn bị cú máy hoặc hành động kế tiếp của video. Giữ các chi tiết ngoài phạm vi chỉnh sửa và giữ đúng sản phẩm gốc. Chỉ viết prompt ảnh.'
-    : `LUỒNG TỰ ĐỘNG, LƯỢT 1. Chỉ soạn 7 prompt ảnh theo Master. Trả JSON thuần {"productScale":"Kết luận về kích thước và căn cứ","imagePrompts":[{"index":1,"title":"Tên cảnh","prompt":"Nội dung đủ A–F"}]} với đúng 7 mục index 1–7. Mỗi prompt độc lập, cô đọng, giữ nguyên khóa ảnh trong B và chỉ ghi đúng các số “Ảnh tham chiếu bắt buộc: ẢNH …” cần thiết cho cảnh đó. Dùng tỷ lệ ${settings.aspect} cho cả 7 ảnh thay cho tỷ lệ mặc định trong tài liệu. Không nhắc tới “video AI” hay chuẩn bị cú máy trong nội dung prompt ảnh; chỉ mô tả bố cục tĩnh có khoảng thoáng, ánh sáng tách khối (rim light nhẹ, highlight vật liệu) và hậu cảnh có chiều sâu bokeh dịu. Giá được giữ cho lượt 2. Danh sách mẫu đã có trong tab, không lặp lại trong JSON.`;
-  const scaleTask = revisions
-    ? 'Giữ nguyên kết luận kích thước đã lưu và ràng buộc tỷ lệ sản phẩm với bàn tay.'
-    : 'Trước khi viết 7 prompt, điền productScale bằng một kết luận ngắn tối đa 500 ký tự, nêu ảnh nguồn làm căn cứ, tương quan với bàn tay và cách cầm phù hợp. Không cần ghi số cm nếu mô tả trực quan đã đủ. Dùng đúng kết luận này trong cả 7 cảnh. Với cảnh có người cầm, nêu rõ các mốc tương quan tay và sản phẩm trong mô tả bố cục.';
-  const scale = revisions && product.productScale ? `\nKết luận kích thước đã lưu từ lượt ảnh: ${product.productScale}` : '';
+    : `LUỒNG TỰ ĐỘNG, LƯỢT 1. Chỉ soạn 7 prompt ảnh theo Master. Trả JSON thuần {"imagePrompts":[{"index":1,"title":"Tên cảnh","prompt":"Nội dung đủ A–F"}]} với đúng 7 mục index 1–7. Mỗi prompt độc lập, cô đọng, giữ nguyên khóa ảnh trong B. Dùng tỷ lệ ${settings.aspect} cho cả 7 ảnh thay cho tỷ lệ mặc định trong tài liệu. Không nhắc tới “video AI” hay chuẩn bị cú máy trong nội dung prompt ảnh; chỉ mô tả bố cục tĩnh có khoảng thoáng, ánh sáng tách khối (rim light nhẹ, highlight vật liệu) và hậu cảnh có chiều sâu bokeh dịu. Giá được giữ cho lượt 2. Danh sách mẫu đã có trong tab, không lặp lại trong JSON.`;
+  const filterGuidance = 'Đầu lọc được ưu tiên hơn Master và prompt cũ về nhận diện, biến thể, kích thước và cách giữ. Mục B ghi đúng references: primary trước rồi đến ảnh support đúng vai trò. Ảnh dùng đo tỷ lệ chỉ cung cấp kích thước, kể cả khi ảnh đó là ảnh chính. Dùng variant.identity và evidence để giữ mẫu thật, bỏ chi tiết trong confusable và unknown. Chỉ nêu recognition và góc tương ứng ở cảnh được gán. Trong D, lấy cách nắm, đỡ, treo, đeo hoặc đặt đúng theo placement.text. Góc tay và action phải phù hợp với điểm nắm hoặc điểm tựa đã chốt. Sửa mọi chỉ dẫn mâu thuẫn trong A–F, kể cả khi prompt cũ để vật nằm trên lòng bàn tay hướng thẳng vào camera. Giữ tỷ lệ theo scale, hoặc theo ảnh đã gán nếu scale rỗng.';
   const background = revisions ? '' : kolBackgroundGuidance(product);
   const kolGuidance = product.kolReference
-    ? `\nChỉ PROMPT ẢNH 1 dùng ảnh KOL tham chiếu. Quy tắc này thay thế chỉ dẫn thiết kế ngoại hình KOL trong Master cho ảnh 1. Gọi nhân vật là “KOL trong ảnh KOL tham chiếu”. Không mô tả hay suy đoán đặc điểm nhận diện. ${kolIdentity} Vẫn mô tả hành động cầm sản phẩm, bố cục, ánh sáng và bối cảnh theo yêu cầu của cảnh. Ảnh 2–7 là các cảnh trám. Nếu cảnh cần có người, mô tả nhân vật theo hướng dẫn cũ của Master. Ứng dụng chỉ đính kèm ảnh KOL cho ảnh 1, giữ nguyên thứ tự và cách đánh số các ảnh sản phẩm.` : '';
+    ? `\nChỉ PROMPT ẢNH 1 dùng ảnh KOL tham chiếu. Quy tắc này thay thế chỉ dẫn thiết kế ngoại hình KOL trong Master cho ảnh 1. Gọi nhân vật là “KOL trong ảnh KOL tham chiếu”. Không mô tả hay suy đoán đặc điểm nhận diện. ${kolIdentity} Mô tả cách KOL giới thiệu sản phẩm theo placement, cùng bố cục, ánh sáng và bối cảnh của cảnh. Ảnh 2–7 là các cảnh trám. Nếu cảnh cần có người, mô tả nhân vật theo hướng dẫn cũ của Master. Ứng dụng chỉ đính kèm ảnh KOL cho ảnh 1, giữ nguyên thứ tự và cách đánh số các ảnh sản phẩm.` : '';
   const outfit = !revisions || revisions.some(item => item.index === 1) ? kolOutfitGuidance : '';
   const kolFraming = !revisions || revisions.some(item => item.index === 1)
-    ? '\nBỐ CỤC & CÁCH CẦM PROMPT ẢNH 1: Lấy khung trung cận vừa tầm từ ngang bụng hoặc mép bàn trưng bày trở lên (không lấy thừa dưới thắt lưng hay khoảng trống cao trên đầu) để cả mặt KOL và sản phẩm đều to, rõ nét. Nếu sản phẩm nhỏ gọn (cỡ nắm tay/lòng bàn tay trở xuống theo productScale), KHÔNG nhón bằng đầu ngón tay hay giơ lệch ra mép ngoài khung; ưu tiên đặt sản phẩm trên lòng bàn tay đỡ mở hướng mặt chính diện hoặc dùng hai tay giữ hai chiếc (nếu là combo) đưa gọn vào vùng trung tâm trước ngực (không che mặt) để lộ trọn cấu tạo sản phẩm.'
+    ? '\nBỐ CỤC & CÁCH GIỚI THIỆU ẢNH 1: Lấy khung vừa đủ thấy rõ KOL, trọn sản phẩm và điểm giữ. Nếu sản phẩm tựa trên bàn, sàn hoặc giá, chọn khung thấy cả điểm tựa và KOL giới thiệu bên cạnh. Nếu đưa sản phẩm lên, giữ điểm nắm thật và đổi góc máy để lộ chi tiết. Lòng bàn tay ngửa đỡ bên dưới theo placement.'
     : '';
   const closeUp = !revisions || revisions.some(item => item.index === 4) ? fullProductCloseUpGuidance : '';
   const tail = `\nCó ${refs.length} ảnh nguồn, đánh số từ ẢNH 1 theo thứ tự đính kèm.${product.tet ? '\nTết' : ''}`;
   return {
     model: BOT_MODEL, store: false, stream: true,
-    instructions: `${source.instructions}\n\n${instructions}\n\n${productReferenceGuidance}\n\nQUY TẮC KÍCH THƯỚC VẬT LÝ CỦA SẢN PHẨM\n${productScaleRules.join('\n')}\n${scaleTask}${kolGuidance}${background}${outfit}${kolFraming}${closeUp}`,
+    instructions: `${source.instructions}\n\n${instructions}\n\n${productReferenceGuidance}\n\nQUY TẮC KÍCH THƯỚC VẬT LÝ CỦA SẢN PHẨM\n${productScaleRules.join('\n')}\n${filterGuidance}${kolGuidance}${background}${outfit}${kolFraming}${closeUp}`,
     input: [{ role: 'user', content: [
       { type: 'input_text', text: `Tài liệu ${masterName}\n${source.master}` },
       { type: 'input_text', text: `Tài liệu ${templatesName}\n${source.templateFile}` },
       ...refs.map(image => ({ type: 'input_image', image_url: image.dataUrl })),
       ...(revisions ? [{ type: 'input_text', text: `Prompt hiện tại và yêu cầu chỉnh sửa từng ảnh:\n${JSON.stringify(revisions)}` }] : []),
-      { type: 'input_text', text: `Sản phẩm: ${product.name}\nMô tả: ${product.description}\nGiá bán: ${price}đ${scale}${tail}` }
+      { type: 'input_text', text: `Kết quả đầu lọc sản phẩm:\n${JSON.stringify(profile)}\nGiá bán: ${price}đ${tail}` }
     ] }]
   };
 }
@@ -583,12 +614,64 @@ function salesVoiceSection(prompt) {
     : prompt.match(/^Lời thoại:[ \t]*(?:“[^“”"\r\n]+”|"[^“”"\r\n]+")[ \t]*$/m)?.[0];
 }
 
+function restoreSalesDialogue(prompt) {
+  const section = prompt.split(/\r?\n/u).find(line => line.startsWith(fullDialogueLabel));
+  if (!section || !prompt.includes('Cắt thẳng theo thứ tự:')) return prompt;
+  const voice = section.slice(fullDialogueLabel.length).trim();
+  const directions = prompt.replace(/\r\n/g, '\n').replace(section + '\n\n', '').replace(section, '')
+    .replace(timedShotLine, line => line
+      .replace(/ (?:KOL nói: .+|Cùng giọng KOL thuyết minh ngoài hình: .+|Shot này không có lời thoại\.)$/u, '')
+      .replace(timedLipSync, '').replace(/ {2,}/gu, ' ').trimEnd())
+    .replace(timedDialogueRule, continuousDialogueRule);
+  return `${directions.trimEnd()}\nLời thoại: “${voice}”`;
+}
+
+export function formatSalesDialogueForFlow(prompt, duration) {
+  prompt = formatSalesVideoPrompt(prompt, duration);
+  if (!prompt.startsWith(videoLook) || !prompt.includes('Cắt thẳng theo thứ tự:')) return prompt;
+  const section = salesVoiceSection(prompt);
+  const shots = [...prompt.matchAll(videoShotPrefix)];
+  if (!section || shots.map(shot => shot[1]).join('') !== '1234' || !shots.every(([, , start, end], index) =>
+    Number(start) === (index ? Number(shots[index - 1][3]) : 0) && Number(end) > Number(start))) return prompt;
+  const rhythm = 'Nhịp lời thoại — Nói tự nhiên như đang review sản phẩm với người xem, ngắt nghỉ theo cụm ý. Giữ lời nói liền mạch qua các cảnh cắt. Khi KOL lên hình và lời thoại đang phát, khớp môi theo giọng.';
+  return prompt.replace(dialogueRhythmLine, '')
+    .replace(timedShotLine, line => line.replace(legacyLipSync, '')
+      .replace('KOL nhìn ống kính và nói tiếp, khẽ nghiêng đầu.', 'KOL nhìn ống kính, khẽ nghiêng đầu.')
+      .replace(/ {2,}/gu, ' ').trimEnd())
+    .replace(section, () => `${rhythm}\n${section}`);
+}
+
+export function refreshSalesVideoShots(previous, replacement, changedReferences) {
+  previous = restoreSalesDialogue(previous);
+  const shotLine = /^(([1-4])\. (?:\[[^\]\r\n]+\] )?)(ẢNH ([1-3])(?: \(KOL\))?\.[^\r\n]*)$/gm;
+  const previousShots = [...previous.matchAll(shotLine)];
+  const newShots = [...replacement.matchAll(shotLine)];
+  const matchesLayout = shots => shots.map(shot => shot[2]).join('') === '1234' &&
+    shots.every((shot, index) => Number(shot[4]) === videoShotImages[index]);
+  if (previous.includes('Cắt thẳng theo thứ tự:') && matchesLayout(previousShots) && matchesLayout(newShots)) {
+    const updated = previous.replace(shotLine, (line, prefix, shot, _direction, reference) =>
+      changedReferences.includes(Number(reference)) ? prefix + newShots[Number(shot) - 1][3] : line);
+    return updated.includes(videoReferenceIsolation) ? updated : updated.replace(videoScaleLine, videoScaleLine + videoReferenceIsolation);
+  }
+  const voice = salesVoiceSection(previous)?.match(quotedDialogue)?.[1];
+  return voice ? replacement.replace(/^Lời thoại: .*$/mu, () => `Lời thoại: “${voice}”`) : replacement;
+}
+
+export function validateSalesVideoWordCount(prompt, index, duration) {
+  if (index !== 3 || duration !== 10) return;
+  const count = videoDialogueWordCount(prompt);
+  if (count !== videoThreeWordsAtTenSeconds) {
+    throw Object.assign(new Error(`Lời thoại Video 3 có ${count} từ. Clip 10 giây cần đúng ${videoThreeWordsAtTenSeconds} từ. Hãy tạo lại prompt Video 3 hoặc chỉnh lời thoại.`), { code: 'VIDEO_THREE_WORD_COUNT' });
+  }
+}
+
 export function validateSalesVideoPrompt(value, index, product) {
   const prompt = formatSalesVideoPrompt(typeof value === 'string' ? value.trim() : '', product.settings?.duration);
   const voiceSection = salesVoiceSection(prompt);
   const voice = voiceSection?.match(quotedDialogue)?.[1];
   if (!voice || prompt.length > 40000 || prompt.split(voice).length !== 2) throw new Error(`Prompt video ${index} cần ghi nguyên văn lời thoại trong ngoặc kép đúng một lần.`);
   validateSalesVideoVoice(voice, index, product);
+  validateSalesVideoWordCount(prompt, index, product.settings?.duration);
   if (prompt.startsWith('### 1. ')) return withSalesVideoVoice(prompt, index, product);
   return index === 2 ? prompt.replace(voiceSection, `Lời thoại: “${productPriceVoice(product)}”`) : prompt;
 }
@@ -606,44 +689,71 @@ function validCutaway(cutaway, allowLegacy) {
     shortLines(cutaway.vfx, cutaway.vfx.length, 140);
 }
 
-function readSalesVideoItems(text) {
+export function readSalesVideoItems(text) {
   const clean = text.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```\s*$/iu, '$1');
   return JSON.parse(clean).videoPrompts;
 }
 
-export async function completeSalesVideoScript(text, product, ask) {
-  try {
-    return { text, prompts: parseSalesVideos(text, product) };
-  } catch (error) {
-    if (error.code !== 'VIDEO_ONE_WORD_COUNT') throw error;
-    const items = readSalesVideoItems(text);
-    const { remainingWords, slotCount } = videoOneBudget(product.template);
-    const replacement = await ask({
-      model: BOT_MODEL, reasoning: { effort: 'low' }, store: false, stream: true,
-      instructions: `Viết nội dung điền vào lời thoại Video 1. Chỉ trả JSON thuần dạng {"slotWords":[["từ","mẫu"]]}. Mỗi phần tử con ứng với một ô biến của mẫu. Trả đúng ${slotCount} mảng con và đúng ${remainingWords} phần tử từ trên tất cả mảng con. Mỗi chuỗi chứa đúng một từ đếm theo khoảng trắng. Dùng tên và công dụng có căn cứ từ mô tả sản phẩm, nối các từ lại phải thành một cụm tự nhiên trong câu mẫu.`,
-      input: [{ role: 'user', content: [{ type: 'input_text', text: JSON.stringify({
-        template: product.template.voice, name: product.name, description: product.description,
-      }) }] }],
-    });
-    let slotWords;
-    try { slotWords = JSON.parse(replacement.trim().replace(/^\x60{3}(?:json)?\s*\n([\s\S]*?)\n\x60{3}\s*$/iu, '$1')).slotWords; }
-    catch { throw new Error('Phản hồi sửa ô biến Video 1 chưa đúng định dạng JSON.'); }
-    if (!Array.isArray(slotWords) || slotWords.length !== slotCount ||
-        !slotWords.every(words => Array.isArray(words) && words.length && words.every(word => typeof word === 'string' && /^\S+$/u.test(word)))) {
-      throw new Error('Phản hồi sửa ô biến Video 1 cần tách từng từ thành một phần tử.');
-    }
-    items[0].slots = slotWords.map(words => words.join(' '));
-    const repaired = JSON.stringify({ videoPrompts: items });
-    return { text: repaired, prompts: parseSalesVideos(repaired, product) };
+async function repairSalesDialogue(item, product, ask, profile) {
+  const { index } = item;
+  const template = index === 1 ? product.template.voice : featureVoice(product.source.master, product.source.templateFile);
+  const wordLimit = index === 1 ? getVideoOneWordLimit(product.template.index) : videoThreeWordsAtTenSeconds;
+  const { remainingWords, fields } = dialogueBudget(template, wordLimit);
+  if (!fields.length) { item.slots = []; return; }
+  const exact = index === 3 || exactVideoOneLength(product);
+  const format = exact
+    ? `Chỉ trả JSON thuần dạng {"slotWords":[["từ","mẫu"]]}. Trả đúng ${fields.length} mảng con và đúng ${remainingWords} phần tử từ trên tất cả mảng con. Mỗi chuỗi chứa đúng một từ đếm theo khoảng trắng.`
+    : `Chỉ trả JSON thuần dạng {"slots":${JSON.stringify(fields.map((_, i) => `cụm điền ô ${i + 1}`))}}. Trả đúng ${fields.length} chuỗi khác rỗng, tổng tối đa ${remainingWords} từ đếm theo khoảng trắng.`;
+  const replacement = await ask({
+    model: BOT_MODEL, reasoning: { effort: 'low' }, store: false, stream: true,
+    instructions: `Viết nội dung điền vào lời thoại Video ${index}. ${format} Điền theo thứ tự ${fields.join(', ')}. Chỉ ghi cụm thay thế cho từng ô, bỏ tên ô, dấu ngoặc và chữ cố định của mẫu. Dùng tên, đặc điểm và công dụng có căn cứ. Rút gọn tên nếu cần để điền đủ ô. Tránh lặp ý, lời đệm và cách gọi kích thước mơ hồ. Cụm điền vào phải tự nhiên trong câu mẫu.`,
+    input: [{ role: 'user', content: [{ type: 'input_text', text: JSON.stringify({
+      template, previousSlots: item.slots, previousDialogue: item.dialogue, name: profile?.name, facts: profile?.facts,
+    }) }] }],
+  });
+  let reply;
+  try { reply = JSON.parse(replacement.trim().replace(/^\x60{3}(?:json)?\s*\n([\s\S]*?)\n\x60{3}\s*$/iu, '$1')); }
+  catch { throw new Error(`Phản hồi sửa ô biến Video ${index} chưa đúng định dạng JSON.`); }
+  if (!exact) { item.slots = reply?.slots; return; }
+  const slotWords = reply?.slotWords;
+  if (!Array.isArray(slotWords) || slotWords.length !== fields.length ||
+      !slotWords.every(words => Array.isArray(words) && words.length && words.every(word => typeof word === 'string' && /^\S+$/u.test(word)))) {
+    throw new Error(`Phản hồi sửa ô biến Video ${index} cần tách từng từ thành một phần tử.`);
+  }
+  const slots = slotWords.map(words => words.join(' '));
+  if (index === 1) item.slots = slots;
+  else {
+    let slotIndex = 0;
+    item.dialogue = template.replace(dialogueSlotPattern, () => slots[slotIndex++]);
   }
 }
 
-export function parseSalesVideos(text, product, { allowLegacy = false } = {}) {
+export async function completeSalesVideoScript(text, product, ask, profile, onlyIndex) {
+  const options = { profile, onlyIndex };
+  const repairs = new Map([['VIDEO_ONE_DIALOGUE', 1], ['VIDEO_THREE_WORD_COUNT', 3]]);
+  for (;;) {
+    try {
+      return { text, prompts: parseSalesVideos(text, product, options) };
+    } catch (error) {
+      const index = repairs.get(error.code);
+      if (!index) throw error;
+      repairs.delete(error.code);
+      const videoPrompts = readSalesVideoItems(text);
+      await repairSalesDialogue(videoPrompts.find(item => item.index === index), product, ask, profile);
+      text = JSON.stringify({ videoPrompts });
+    }
+  }
+}
+
+export function parseSalesVideos(text, product, { allowLegacy = false, profile, onlyIndex } = {}) {
   let items;
   try { items = readSalesVideoItems(text); } catch { throw new Error('Kịch bản video chưa đúng định dạng JSON.'); }
-  if (!Array.isArray(items) || items.length !== 3) throw new Error('Kịch bản cần đúng 3 prompt video.');
+  const indices = onlyIndex === undefined ? [1, 2, 3] : [onlyIndex];
+  if (!Array.isArray(items) || items.length !== indices.length) {
+    throw new Error(onlyIndex === undefined ? 'Kịch bản cần đúng 3 prompt video.' : `Kịch bản cần đúng 1 prompt cho Video ${onlyIndex}.`);
+  }
   return items.map((item, position) => {
-    const index = position + 1;
+    const index = indices[position];
     if (item?.index !== index) throw new Error(`Kịch bản video ${index} có số thứ tự không đúng.`);
     const cinema = item.cinematography;
     const hasDirections = Array.isArray(cinema) && cinema.length === 2 && cinema.every(cutaway => validCutaway(cutaway, allowLegacy));
@@ -655,44 +765,54 @@ export function parseSalesVideos(text, product, { allowLegacy = false } = {}) {
     if (index === 1 && (!allowLegacy || item.slots !== undefined)) {
       const template = product.template.voice;
       const fields = template.match(dialogueSlotPattern) ?? [];
-      if (!shortLines(item.slots, fields.length, 400)) {
-        throw new Error(`Kịch bản video 1 cần điền đủ ${fields.length} ô biến thoại theo mẫu.`);
+      if (!shortLines(item.slots, fields.length, 400) || item.slots.some(slot => /["“”{}\[\]]/u.test(slot))) {
+        throw Object.assign(new Error(`Kịch bản video 1 cần điền đủ ${fields.length} ô biến thoại theo mẫu.`), { code: 'VIDEO_ONE_DIALOGUE' });
       }
       let slotIndex = 0;
       voice = template.replace(dialogueSlotPattern, () => item.slots[slotIndex++].trim());
     }
-    if (index === 1 && exactVideoOneLength(product)) {
+    if (index === 1) {
       const wordLimit = getVideoOneWordLimit(product.template.index);
       const count = voice ? voice.trim().split(/\s+/u).length : 0;
-      if (count !== wordLimit) {
-        throw Object.assign(new Error(`Lời thoại Video 1 có ${count} từ. Mẫu 15 cần đúng ${wordLimit} từ cho clip 10 giây.`), { code: 'VIDEO_ONE_WORD_COUNT' });
+      const exact = exactVideoOneLength(product);
+      if (exact ? count !== wordLimit : count > wordLimit) {
+        const limit = exact ? `Mẫu 15 cần đúng ${wordLimit} từ cho clip 10 giây.` : `Mẫu đã chọn cho phép tối đa ${wordLimit} từ.`;
+        throw Object.assign(new Error(`Lời thoại Video 1 có ${count} từ. ${limit}`), { code: 'VIDEO_ONE_DIALOGUE' });
       }
     }
-    const factory = product.background === 'factory'
-      ? ' Trong cảnh KOL, công nhân và dây chuyền có sẵn chỉ chuyển động nhẹ đúng công đoạn trong ảnh.' : '';
+    const background = product.background === 'factory'
+      ? ' Trong cảnh KOL, công nhân và dây chuyền có sẵn chỉ chuyển động nhẹ đúng công đoạn trong ảnh.'
+      : product.background === 'product' ? ' Giữ nguyên địa điểm sử dụng và các chi tiết môi trường theo ảnh KOL.' : '';
     const shots = videoShotImages.map((image, shotIndex) => {
       const { shortStart } = videoShotOpenings[shotIndex];
       const shotNumber = shotIndex + 1;
+      const sourceIndex = videoReferences[index - 1][image - 1];
+      const scene = profile?.scenes[sourceIndex - 1];
+      const stateLock = scene?.state ? ` Giữ đúng trạng thái của riêng ảnh này: ${scene.state.replace(/[.!?]+$/u, '')}.` : '';
+      const contactLock = scene?.contact ? ` Giữ nguyên điểm nắm hoặc tựa trong ảnh: ${scene.contact.replace(/[.!?]+$/u, '')}.` : '';
+      const recognitionLock = scene?.recognition ? ` ${scene.recognition.replace(/[.!?]+$/u, '')}.` : '';
       if (image === 1) {
         const motion = shotNumber === 1
           ? 'KOL nhìn ống kính, chớp mắt và gật nhẹ. Máy quay tiến nhẹ, giữ rõ mặt KOL và sản phẩm.'
           : 'KOL nhìn ống kính và nói tiếp, khẽ nghiêng đầu. Máy quay giữ ổn định.';
-        return `${shotNumber}. ẢNH ${image} (KOL). ${shortStart} ${motion} Giữ KOL trong khung suốt shot, giữ cách tương tác với sản phẩm theo ảnh. KOL khớp môi theo lời thoại đang phát.${factory}`;
+        const gesture = scene?.action ? ` ${scene.action.replace(/[.!?]+$/u, '')}.` : '';
+        const hands = scene && !scene.action ? ' Giữ sản phẩm và tay ở nguyên tư thế.' : '';
+        return `${shotNumber}. ẢNH ${image} (KOL). ${shortStart}${stateLock}${contactLock}${recognitionLock} ${motion}${gesture}${hands} Giữ KOL trong khung suốt shot, giữ cách tương tác với sản phẩm theo ảnh. ${legacyLipSync}${background}`;
       }
       const cutaway = cinema?.[image - 2];
-      const action = cutaway?.action?.trim() ?? 'Giữ cảnh trám suốt shot, chỉ tiếp tục chuyển động có căn cứ trong ảnh.';
+      let action = cutaway?.action?.trim() ?? 'Giữ cảnh trám suốt shot, chỉ tiếp tục chuyển động có căn cứ trong ảnh.';
+      if (scene) {
+        action = scene.action ? scene.action.replace(/[.!?]+$/u, '') + '.'
+          : 'Giữ sản phẩm và tay ở nguyên tư thế theo ảnh. Tạo chuyển động bằng máy quay và ánh sáng.';
+      }
       const direction = hasDirections
         ? cutawayDirection(cutaway, defaultCutawayCinematography[shotNumber].vfx)
         : (cutaway ?? '').trim();
-      return `${shotNumber}. ẢNH ${image}. ${shortStart} ${action} ${direction}`.trimEnd();
+      return `${shotNumber}. ẢNH ${image}. ${shortStart}${stateLock}${contactLock}${recognitionLock} ${action} ${direction}`.trimEnd();
     }).join('\n');
-    const voiceStyle = index === 3 ? videoReviewVoiceLine : videoDefaultVoiceLine;
-    const delivery = index === 1
-      ? `Đọc nhanh, rõ chữ và ngắt hơi ngắn để nói trọn câu trong ${product.settings.duration} giây.`
-      : index === 3
-        ? videoReviewDelivery
-        : videoDefaultDelivery;
-    const prompt = `${videoLook}\n\nCắt thẳng theo thứ tự:\n${shots}\n\n${videoScaleLine}\n\n${voiceStyle} ${delivery} Cùng giọng đó tiếp tục thuyết minh qua cảnh trám. ${videoAudio} Giữ nhãn có sẵn trên sản phẩm, không chèn phụ đề, bảng giá, sticker, logo mới hoặc giao diện mua hàng.\nLời thoại: “${voice}”`;
-    return validateSalesVideoPrompt(prompt, index, product);
+    const delivery = index === 3 ? videoReviewDelivery : videoDefaultDelivery;
+    const isolation = profile ? videoReferenceIsolation : '';
+    const prompt = `${videoLook}\n\nCắt thẳng theo thứ tự:\n${shots}\n\n${videoScaleLine}${isolation}\n\n${videoVoiceLine} ${delivery} ${continuousDialogueRule} ${videoAudio} Giữ nhãn có sẵn trên sản phẩm, không chèn phụ đề, bảng giá, sticker, logo mới hoặc giao diện mua hàng.\nLời thoại: “${voice}”`;
+    return validateSalesVideoPrompt(withSalesVideoScale(prompt, product, videoReferences[index - 1]), index, product);
   });
 }

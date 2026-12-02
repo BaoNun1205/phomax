@@ -113,7 +113,7 @@ export async function generateImage(transport, input, signal, update) {
   update('ChatGPT đang tạo ảnh');
   // Do not retry a generation POST: a disconnected request may still consume an image allowance.
   const response = await transport.request('/backend-api/codex/images/' + (input.references?.length ? 'edits' : 'generations'), {
-    method: 'POST', body: buildPayload(input), operation: 'Tạo ảnh',
+    method: 'POST', body: buildPayload(input), operation: `Tạo ảnh với ${input.model}`,
   });
   signal.throwIfAborted();
   const item = response?.data?.[0];

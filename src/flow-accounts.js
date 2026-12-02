@@ -25,6 +25,10 @@ function name(input) {
   if (typeof input !== 'string' || !input.trim() || input.length > 80) throw new Error('Tên tài khoản Flow từ 1 đến 80 ký tự.');
   return input.trim();
 }
+export function salesFlowImageAccounts(accounts) {
+  const assigned = accounts.filter(account => account.salesImageProfile);
+  return assigned.length ? assigned : accounts.filter(account => account.name === '1');
+}
 export class FlowAccounts {
   constructor(directory) { this.root = path.join(directory, '.data', 'flow'); this.file = path.join(this.root, 'accounts.json'); this.pending = Promise.resolve(); }
   queue(run) { const result = this.pending.then(run); this.pending = result.catch(() => {}); return result; }
@@ -44,7 +48,14 @@ export class FlowAccounts {
     await this.get(id);
     if (!input || Object.keys(input).some(key => !['name', 'enabled'].includes(key))) throw new Error('Chỉ được sửa tên và trạng thái dùng tài khoản.');
     const accounts = await this.list(), account = accounts.find(item => item.id === id);
-    if (input.name !== undefined) account.name = name(input.name);
+    if (input.name !== undefined) {
+      const label = name(input.name);
+      if (account.name === '1' && label !== '1') {
+        const candidates = salesFlowImageAccounts(accounts);
+        if (candidates.length === 1 && candidates[0] === account) account.salesImageProfile = true;
+      }
+      account.name = label;
+    }
     if (input.enabled !== undefined) { if (typeof input.enabled !== 'boolean') throw new Error('Trạng thái tài khoản không hợp lệ.'); account.enabled = input.enabled; }
     await this.save(accounts); return account;
   }); }

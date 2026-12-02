@@ -1,20 +1,162 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { constants, existsSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
 import { copyFile, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { validatePrompts } from '../public/compose.js';
-import { DEFAULT_UPSCALE_SETTINGS, UPSCALE_PROFILE } from '../public/upscale-settings.js';
+import { DEFAULT_UPSCALE_SETTINGS, isCleanedVideo, isUpscaledVideo, UPSCALE_PROFILE } from '../public/upscale-settings.js';
 import { imageExtension, validateReferences } from './protocol.js';
 import { ProjectStore } from './projects.js';
-import { cleanWatermarkFrames, composeLosslessWatermark } from './flow-watermark.js';
-import { formatSalesVideoPrompt } from './tiktok-sales.js';
+import { cleanWatermarkFrames, cleanWatermarkImage, composeLosslessWatermark } from './flow-watermark.js';
+import { formatSalesDialogueForFlow, validateSalesVideoWordCount } from './tiktok-sales.js';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 async function atomicJSON(file, value) {
   await mkdir(path.dirname(file), { recursive: true }); const temporary = file + '.' + randomUUID() + '.tmp';
   try { await writeFile(temporary, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600 }); await rename(temporary, file); }
   finally { await rm(temporary, { force: true }); }
+}
+async function writeFlowImage(work, data, prefix) {
+  if (!data) return null;
+  const bytes = Buffer.from(data.slice(data.indexOf(',') + 1), 'base64');
+  const file = path.join(work, `${prefix}.${imageExtension(bytes)}`);
+  await writeFile(file, bytes, { flag: 'wx', mode: 0o600 });
+  return file;
+}
+
+async function flowOutputFile(file, output, maximumMB) {
+  const source = await realpath(file), root = await realpath(output), relative = path.relative(root, source);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('Tệp kết quả Flow nằm ngoài thư mục tác vụ.');
+  const info = await stat(source);
+  if (!info.isFile() || info.size < 12 || info.size > maximumMB * 1024 * 1024) throw new Error(`Tệp Flow không hợp lệ hoặc vượt ${maximumMB} MB.`);
+  return { source, size: info.size };
+}
+
+async function mediaHeader(file) {
+  const handle = await open(file, 'r'), header = Buffer.alloc(32);
+  try { await handle.read(header, 0, header.length, 0); } finally { await handle.close(); }
+  return header;
+}
+
+async function flowImageOutput(file, output, maximumMB) {
+  const original = await flowOutputFile(file, output, maximumMB);
+  original.extension = imageExtension(await mediaHeader(original.source));
+  const target = path.join(output, `clean-${randomUUID()}.${original.extension}`);
+  try {
+    const report = await cleanWatermarkImage(original.source, target);
+    if (report.applied) {
+      const cleaned = await flowOutputFile(target, output, maximumMB);
+      cleaned.extension = imageExtension(await mediaHeader(cleaned.source));
+      if (['visible-residual', 'mixed'].includes(report.qualityStatus)) {
+        cleaned.warning = 'Đã xử lý logo Flow. Ảnh có thể còn viền mờ ở vùng logo.';
+      }
+      return cleaned;
+    }
+    if (report.skipReason && report.skipReason !== 'no-watermark-detected') {
+      original.warning = 'Công cụ chưa xóa được logo Flow. Đã lưu ảnh gốc.';
+    }
+  } catch {
+    original.warning = 'Bước xóa logo Flow gặp lỗi. Đã lưu ảnh gốc.';
+  }
+  return original;
+}
+
+function cleanedVideoMetadata(metadata) {
+  return {
+    model: metadata.model ? `${metadata.model}-clean` : 'veo-clean',
+    prompt: metadata.prompt ? `[Đã xóa logo] ${metadata.prompt}` : '[Đã xóa logo]',
+    cleaned: true,
+    upscaled: isUpscaledVideo(metadata),
+    ...(isUpscaledVideo(metadata) && { resolution: '1080p' }),
+    ...(metadata.duration !== undefined && { duration: metadata.duration })
+  };
+}
+function videoOrigin(metadata) {
+  return {
+    sourceVideoId: metadata.sourceVideoId ?? metadata.id,
+    sourceVideoCreatedAt: metadata.sourceVideoCreatedAt ?? metadata.createdAt,
+    ...(metadata.salesVideoIndex && {
+      salesVideoIndex: metadata.salesVideoIndex, salesReferenceFiles: metadata.salesReferenceFiles
+    }),
+    ...(Array.isArray(metadata.mergedSources) && { mergedSources: metadata.mergedSources })
+  };
+}
+
+const processedPromptPrefix = /^(?:\[(?:1080p|Đã xóa logo)\]\s*)+/u;
+function originalVideoPrompt(item) {
+  return typeof item.prompt === 'string' ? item.prompt.replace(processedPromptPrefix, '') : '';
+}
+
+function legacyFinishedSources(prompt, sourcesByPrompt) {
+  const merge = /^\[Video gộp (\d+) đoạn\]\n/u.exec(prompt);
+  if (!merge) {
+    const matches = sourcesByPrompt.get(prompt);
+    return matches?.length === 1 ? matches : [];
+  }
+  const size = Number(merge[1]);
+  if (size < 2 || size > 50) return [];
+  let remaining = prompt.slice(merge[0].length);
+  const ids = [];
+  for (let index = 1; index <= size; index++) {
+    const prefix = `${index}. `;
+    if (!remaining.startsWith(prefix)) return [];
+    remaining = remaining.slice(prefix.length).replace(processedPromptPrefix, '');
+    const match = [...sourcesByPrompt].find(([source]) =>
+      index === size ? remaining === source : remaining.startsWith(source + `\n\n${index + 1}. `));
+    if (!match) return [];
+    const [source, candidates] = match;
+    if (candidates.length === 1) ids.push(candidates[0]);
+    remaining = remaining.slice(source.length + 2);
+  }
+  return ids;
+}
+
+export function completedSalesVideoCount(product, media) {
+  const sources = new Map(media.filter(item => item.jobId && !item.sourceVideoId).map(item => [item.id, item]));
+  for (const video of product.videos) if (video.media?.id) sources.set(video.media.id, video.media);
+  const mediaById = new Map(media.map(item => [item.id, item]));
+  const sourcesByPrompt = new Map();
+  for (const source of sources.values()) {
+    const prompt = originalVideoPrompt(source);
+    if (!prompt) continue;
+    const matching = sourcesByPrompt.get(prompt) ?? [];
+    matching.push(source.id);
+    sourcesByPrompt.set(prompt, matching);
+  }
+  const completed = new Set();
+  for (const item of media) {
+    if (!isCleanedVideo(item) || !isUpscaledVideo(item)) continue;
+    if (Array.isArray(item.mergedSources)) {
+      for (const origin of item.mergedSources) completed.add(origin.sourceVideoId);
+      continue;
+    }
+    const parent = mediaById.get(item.sourceVideoId);
+    const prompt = originalVideoPrompt(item);
+    const legacy = prompt.startsWith('[Video gộp ') || (!item.sourceVideoId && !item.jobId) ||
+      (parent && !parent.jobId && !parent.sourceVideoId && !parent.salesVideoIndex);
+    if (legacy) {
+      for (const id of legacyFinishedSources(prompt, sourcesByPrompt)) completed.add(id);
+    } else {
+      completed.add(item.sourceVideoId ?? item.id);
+    }
+  }
+  const origins = media.flatMap(item => Array.isArray(item.mergedSources) ? item.mergedSources : [videoOrigin(item)]);
+  const finishedSources = new Set();
+  for (const video of product.videos) {
+    let newestId = video.status === 'success' ? video.media?.id : undefined;
+    let newestAt = newestId ? video.media.createdAt ?? '' : '';
+    const files = video.references?.map(index => product.items[index - 1]?.filename);
+    for (const origin of origins) {
+      if (origin.salesVideoIndex !== video.index || !files?.length || origin.salesReferenceFiles?.length !== files.length ||
+          !files.every((file, index) => file && file === origin.salesReferenceFiles[index])) continue;
+      if (!newestId || origin.sourceVideoCreatedAt > newestAt) {
+        newestId = origin.sourceVideoId;
+        newestAt = origin.sourceVideoCreatedAt;
+      }
+    }
+    if (completed.has(newestId)) finishedSources.add(newestId);
+  }
+  return finishedSources.size;
 }
 export function validateFlowInput(value, catalog) {
   if (!value || !['image', 'video'].includes(value.kind)) throw new Error('Chọn tạo ảnh hoặc video Flow.');
@@ -108,6 +250,7 @@ export function generationArgs(input, prompt, accountId, output, files) {
   const resolution = files?.resolution ?? input.resolution ?? '720p';
   const verb = input.kind === 'image' ? (files?.references?.length ? 'i2i' : 't2i') : mode === 'frames' ? 'i2v' : mode === 'reference' ? 'r2v' : 't2v';
   const args = [input.kind, verb, '--profile', accountId, '--model', model, '--aspect', input.aspect, '--json'];
+  if (files?.projectId) args.push('--project', files.projectId);
   if (input.kind === 'image') args.push('--count', String(input.count), '--out', output);
   else {
     args.push('--out-file', path.join(output, 'result.mp4'));
@@ -127,14 +270,30 @@ export function generationArgs(input, prompt, accountId, output, files) {
 export class FlowMedia {
   constructor(directory) {
     this.root = path.join(directory, '.data', 'flow'); this.projects = new ProjectStore(directory, 'flow');
+    this.autoAccountCursorFile = path.join(this.root, 'auto-account-cursor.json');
+    this.mediaWrites = new Set();
+    this.galleryRevision = 0;
+    this.videoSnapshots = new Map();
   }
+  async readAutoAccountCursor() {
+    try { return JSON.parse(await readFile(this.autoAccountCursorFile, 'utf8')); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    for (const job of await this.jobs()) {
+      if (job.accountId !== 'auto') continue;
+      const attempt = job.items.findLast(item => item.attempts?.length)?.attempts.at(-1);
+      if (attempt?.accountId) return { id: attempt.accountId };
+    }
+    return null;
+  }
+  saveAutoAccountCursor({ id, createdAt }) { return atomicJSON(this.autoAccountCursorFile, { id, createdAt }); }
   jobFile(id) { if (!uuid.test(id)) throw new Error('Mã tác vụ Flow không hợp lệ.'); return path.join(this.root, 'jobs', id + '.json'); }
   async saveJob(job) { await atomicJSON(this.jobFile(job.id), job); }
   async job(id) { return JSON.parse(await readFile(this.jobFile(id), 'utf8')); }
   async jobs() {
     const files = await readdir(path.join(this.root, 'jobs')).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
-    const jobs = await Promise.all(files.filter(file => uuid.test(file.slice(0, -5)) && file.endsWith('.json')).map(file => this.job(file.slice(0, -5))));
-    return jobs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const jobs = await Promise.all(files.filter(file => uuid.test(file.slice(0, -5)) && file.endsWith('.json')).map(file =>
+      this.job(file.slice(0, -5)).catch(error => { if (error.code !== 'ENOENT') throw error; return null; })));
+    return jobs.filter(Boolean).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
   async recover() {
     for (const job of await this.jobs()) if (['running', 'starting'].includes(job.status)) {
@@ -152,18 +311,40 @@ export class FlowMedia {
     if (path.dirname(target) !== root || !info.isDirectory() || info.isSymbolicLink() || await realpath(root) !== root || path.relative(root, await realpath(target)) !== id) throw new Error('Thư mục tạm Flow không hợp lệ; dữ liệu được giữ nguyên.');
     await rm(target, { recursive: true });
   }
+  async generateImage(input, accountId, projectId, generate) {
+    const id = randomUUID(), work = path.join(this.root, 'work', id), output = path.join(work, 'output');
+    try {
+      await mkdir(output, { recursive: true });
+      const references = [];
+      for (const [index, data] of input.references.entries()) {
+        // Flow may reuse an upload with the same filename in the project.
+        const fingerprint = createHash('sha256').update(data).digest('hex').slice(0, 24);
+        references.push(await writeFlowImage(work, data, `reference-${index + 1}-${fingerprint}`));
+      }
+      const options = { kind: 'image', model: input.model, aspect: input.ratio, count: 1 };
+      const result = await generate(generationArgs(options, input.prompt, accountId, output, { references, projectId }));
+      const file = result.images?.[0]?.local_path;
+      if (typeof file !== 'string') throw new Error('Flow chưa trả tệp ảnh đã tải hoàn tất. Không tự gửi lại yêu cầu.');
+      const { source, warning } = await flowImageOutput(file, output, 30);
+      return { bytes: await readFile(source), warning, projectId: uuid.test(result.project_id) ? result.project_id : undefined };
+    } finally {
+      await this.clearWork(id).catch(error => console.error('Chưa dọn được thư mục tạm tạo ảnh Flow:', error.message));
+    }
+  }
   async removeProject(id, { allowMissing = false } = {}) {
     const jobs = (await this.jobs()).filter(job => job.projectId === id);
     await this.projects.remove(id).catch(error => { if (!allowMissing || error.code !== 'ENOENT') throw error; });
+    this.videoSnapshots.delete(id);
+    this.galleryRevision++;
     for (const job of jobs) { await this.clearWork(job.id); await rm(this.jobFile(job.id), { force: true }); }
   }
   async createJob(input, accountId, projectId) {
     const project = await this.projects.get(projectId), id = randomUUID();
+    if (input.kind === 'video' && project.productId) {
+      for (const item of input.items ?? []) validateSalesVideoWordCount(item.prompt, item.salesVideoIndex, item.duration);
+    }
     const work = path.join(this.root, 'work', id); await mkdir(work, { recursive: true });
-    const writeImage = async (data, prefix) => {
-      if (!data) return null; const bytes = Buffer.from(data.slice(data.indexOf(',') + 1), 'base64'), extension = imageExtension(bytes);
-      const file = path.join(work, prefix + '.' + extension); await writeFile(file, bytes, { flag: 'wx', mode: 0o600 }); return file;
-    };
+    const writeImage = (data, prefix) => writeFlowImage(work, data, prefix);
 
     let files = { references: [], startImage: null, endImage: null };
     const itemFiles = [];
@@ -203,10 +384,13 @@ export class FlowMedia {
       const duration = typeof itemOrPrompt === 'object' ? itemOrPrompt.duration : input.duration;
       return {
         index,
-        prompt: input.kind === 'video' && project.productId ? formatSalesVideoPrompt(prompt, duration) : prompt,
+        prompt: input.kind === 'video' && project.productId ? formatSalesDialogueForFlow(prompt, duration) : prompt,
         mode,
         model,
         duration,
+        ...(itemOrPrompt?.salesVideoIndex && {
+          salesVideoIndex: itemOrPrompt.salesVideoIndex, salesReferenceFiles: itemOrPrompt.salesReferenceFiles
+        }),
         status: 'pending',
         media: []
       };
@@ -234,18 +418,18 @@ export class FlowMedia {
     if (!Array.isArray(paths) || !paths.length || paths.some(file => typeof file !== 'string')) throw new Error('Flow chưa trả tệp đã tải hoàn tất. Không tự gửi lại yêu cầu.');
     const media = item.media;
     for (const file of paths) {
-      const source = await realpath(file), root = await realpath(output), relative = path.relative(root, source);
-      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('Tệp kết quả Flow nằm ngoài thư mục tác vụ.');
-      const info = await stat(source); if (!info.isFile() || info.size < 12 || info.size > 512 * 1024 * 1024) throw new Error('Tệp Flow không hợp lệ hoặc vượt 512 MB.');
-      const handle = await open(source, 'r'), header = Buffer.alloc(32);
-      try { await handle.read(header, 0, 32, 0); } finally { await handle.close(); }
-      const extension = input.kind === 'video' ? header.toString('ascii', 4, 8) === 'ftyp' ? 'mp4' : null : imageExtension(header);
+      const { source, size, extension: imageFormat, warning } = input.kind === 'image'
+        ? await flowImageOutput(file, output, 512) : await flowOutputFile(file, output, 512);
+      const extension = imageFormat ?? ((await mediaHeader(source)).toString('ascii', 4, 8) === 'ftyp' ? 'mp4' : null);
       if (!extension) throw new Error('Flow không trả MP4 hợp lệ.');
       const id = randomUUID(), directory = context.project.directory; await mkdir(directory, { recursive: true });
       const filename = id + '.' + extension, target = path.join(directory, filename);
       await copyFile(source, target, constants.COPYFILE_EXCL);
-      const entry = { id, filename, projectId: context.project.id, accountId: item.accountId ?? context.job.accountId, jobId: context.job.id, kind: input.kind, model: item.model ?? input.model, prompt: item.prompt, bytes: info.size, createdAt: new Date().toISOString(), ...(item.duration !== undefined ? { duration: Number(item.duration) } : input.duration !== undefined ? { duration: Number(input.duration) } : {}) };
+      const entry = { id, filename, projectId: context.project.id, accountId: item.accountId ?? context.job.accountId, jobId: context.job.id, kind: input.kind, model: item.model ?? input.model, prompt: item.prompt, bytes: size, createdAt: new Date().toISOString(), ...(item.duration !== undefined ? { duration: Number(item.duration) } : input.duration !== undefined ? { duration: Number(input.duration) } : {}) };
+      if (item.salesVideoIndex) Object.assign(entry, { salesVideoIndex: item.salesVideoIndex, salesReferenceFiles: item.salesReferenceFiles });
+      if (warning) item.warning = warning;
       await atomicJSON(path.join(directory, id + '.json'), entry); media.push(entry);
+      if (entry.kind === 'video') this.galleryRevision++;
     }
     return media;
   }
@@ -256,6 +440,35 @@ export class FlowMedia {
     }));
     return items.sort((a, b) => a.order > b.order ? -1 : a.order < b.order ? 1 : b.id.localeCompare(a.id)).map(({ order, ...item }) => item);
   }
+  async finishedSalesVideos(product) {
+    if (!product.flowProjectId || product.videos?.length !== 3) return 0;
+    try {
+      const { directory } = await this.projects.get(product.flowProjectId);
+      const { mtimeNs } = await stat(directory, { bigint: true });
+      let snapshot = this.videoSnapshots.get(product.flowProjectId);
+      if (snapshot?.mtimeNs !== mtimeNs) {
+        const files = (await readdir(directory, { withFileTypes: true })).filter(entry => entry.isFile());
+        const filenames = new Set(files.map(entry => entry.name));
+        const entries = await Promise.all(files.filter(entry => entry.name.endsWith('.json') && uuid.test(entry.name.slice(0, -5))).map(async entry => {
+          const id = entry.name.slice(0, -5);
+          try {
+            const metadata = JSON.parse(await readFile(path.join(directory, entry.name), 'utf8'));
+            if (metadata?.kind === 'video' && metadata.id === id && metadata.projectId === product.flowProjectId &&
+                metadata.filename === id + '.mp4' && filenames.has(metadata.filename)) return metadata;
+          } catch (error) {
+            if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+          }
+          return null;
+        }));
+        snapshot = { mtimeNs, media: entries.filter(Boolean) };
+        this.videoSnapshots.set(product.flowProjectId, snapshot);
+      }
+      return completedSalesVideoCount(product, snapshot.media);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      return 0;
+    }
+  }
   async get(projectId, id) {
     if (!uuid.test(id)) throw new Error('Mã kết quả Flow không hợp lệ.');
     const project = await this.projects.get(projectId), metadata = JSON.parse(await readFile(path.join(project.directory, id + '.json'), 'utf8'));
@@ -264,7 +477,18 @@ export class FlowMedia {
     if (path.dirname(real) !== root) throw new Error('Đường dẫn kết quả Flow không hợp lệ.');
     return { metadata, file: real };
   }
-  async remove(projectId, id) { const item = await this.get(projectId, id); await unlink(item.file); const project = await this.projects.get(projectId); await unlink(path.join(project.directory, id + '.json')); }
+  async remove(projectId, id) {
+    const key = `${projectId}/${id}`;
+    if (this.mediaWrites.has(key)) throw new Error('Tệp này đang được xử lý. Hãy chờ trước khi xóa.');
+    this.mediaWrites.add(key);
+    try {
+      const item = await this.get(projectId, id);
+      await unlink(item.file);
+      if (item.metadata.kind === 'video') this.galleryRevision++;
+      const project = await this.projects.get(projectId);
+      await unlink(path.join(project.directory, id + '.json'));
+    } finally { this.mediaWrites.delete(key); }
+  }
   async mergeVideos(projectId, mediaIds) {
     if (!Array.isArray(mediaIds) || mediaIds.length < 2) throw new Error('Cần chọn ít nhất 2 video để ghép nối.');
     for (const id of mediaIds) {
@@ -344,11 +568,22 @@ export class FlowMedia {
       kind: 'video',
       model: items[0].metadata.model ?? 'veo-merge',
       prompt: combinedPrompt,
+      mergedSources: items.flatMap(({ metadata }) => metadata.mergedSources ?? [videoOrigin(metadata)]),
+      cleaned: items.every(({ metadata }) => isCleanedVideo(metadata)),
+      upscaled: items.every(({ metadata }) => isUpscaledVideo(metadata)),
       bytes: fileInfo.size,
       createdAt: new Date().toISOString()
     };
     await atomicJSON(path.join(directory, id + '.json'), entry);
+    this.galleryRevision++;
     return entry;
+  }
+  async cleanVideoFile(item, workDir, reportProgress) {
+    const processed = path.join(workDir, 'processed.mp4'), lossless = path.join(workDir, 'lossless.mp4');
+    const regions = await cleanWatermarkFrames(item.file, processed, reportProgress);
+    reportProgress(91);
+    await composeLosslessWatermark(item.file, processed, regions, workDir, lossless);
+    return lossless;
   }
   async removeWatermarks(projectId, mediaIds, onProgress) {
     if (!Array.isArray(mediaIds) || mediaIds.length === 0) throw new Error('Cần chọn ít nhất 1 video để xóa logo.');
@@ -362,10 +597,6 @@ export class FlowMedia {
     const project = await this.projects.get(projectId), directory = project.directory;
     await mkdir(directory, { recursive: true });
 
-    const defaultGwrPath = 'D:\\Phomai\\tools\\gemini-watermark-remover\\bin\\gwr.mjs';
-    const gwrScript = process.env.GWR_CLI_PATH || (existsSync(defaultGwrPath) ? defaultGwrPath : path.resolve(import.meta.dirname, '../../tools/gemini-watermark-remover/bin/gwr.mjs'));
-    if (!existsSync(gwrScript)) throw new Error('Không tìm thấy công cụ xóa logo video.');
-
     const createdEntries = [];
     for (const [index, item] of items.entries()) {
       const reportProgress = percent => onProgress?.({ videoIndex: index + 1, totalVideos: items.length, percent });
@@ -377,22 +608,19 @@ export class FlowMedia {
 
       const workId = randomUUID(), workDir = path.join(this.root, 'work', workId);
       await mkdir(workDir, { recursive: true });
-      const processed = path.join(workDir, 'processed.mp4'), lossless = path.join(workDir, 'lossless.mp4');
       let published = false;
       try {
-        const regions = await cleanWatermarkFrames(gwrScript, item.file, processed, reportProgress);
-        reportProgress(91);
-        await composeLosslessWatermark(item.file, processed, regions, workDir, lossless);
+        const lossless = await this.cleanVideoFile(item, workDir, reportProgress);
         await rename(lossless, target);
         published = true;
         const fileInfo = await stat(target);
         const entry = {
           id: cleanId, filename: cleanFilename, projectId, accountId: item.metadata.accountId ?? null, jobId: null,
-          kind: 'video', model: item.metadata.model ? `${item.metadata.model}-clean` : 'veo-clean',
-          prompt: item.metadata.prompt ? `[Đã xóa logo] ${item.metadata.prompt}` : '[Đã xóa logo]',
-          bytes: fileInfo.size, createdAt: new Date().toISOString(), cleaned: true, lossless: true
+          kind: 'video', ...cleanedVideoMetadata(item.metadata), ...videoOrigin(item.metadata),
+          bytes: fileInfo.size, createdAt: new Date().toISOString(), lossless: true
         };
         await atomicJSON(path.join(directory, cleanId + '.json'), entry);
+        this.galleryRevision++;
         createdEntries.push(entry);
         reportProgress(100);
       } catch (error) {
@@ -404,6 +632,43 @@ export class FlowMedia {
     }
 
     return createdEntries;
+  }
+
+  async enhanceVideo(projectId, id, options, onProgress) {
+    const key = `${projectId}/${id}`;
+    if (this.mediaWrites.has(key)) throw new Error('Video này đang được xử lý.');
+    this.mediaWrites.add(key);
+    let workId;
+    try {
+      const item = await this.get(projectId, id);
+      if (item.metadata.kind !== 'video') throw new Error('Chỉ hỗ trợ xóa logo và Ultra HD cho video.');
+      const cleaned = isCleanedVideo(item.metadata), upscaled = isUpscaledVideo(item.metadata);
+      if (cleaned && upscaled) return [item.metadata];
+      if (cleaned) {
+        return await this.upscaleVideoItems(projectId, [item], options, progress => onProgress?.({ ...progress, stage: 'upscale' }));
+      }
+      if (upscaled) {
+        return await this.removeWatermarks(projectId, [id], progress => onProgress?.({ ...progress, stage: 'logo' }));
+      }
+      workId = randomUUID();
+      const workDir = path.join(this.root, 'work', workId);
+      await mkdir(workDir, { recursive: true });
+      onProgress?.({ stage: 'logo', percent: 0 });
+      let file;
+      try {
+        file = await this.cleanVideoFile(item, workDir, percent => onProgress?.({ stage: 'logo', percent: Math.round(percent / 2) }));
+      } catch (error) {
+        throw new Error('Không thể xóa logo video: ' + String(error.stderr || error.message).trim().slice(-330));
+      }
+      onProgress?.({ stage: 'upscale', percent: 50 });
+      const cleanItem = { file, metadata: { ...item.metadata, ...cleanedVideoMetadata(item.metadata) } };
+      return await this.upscaleVideoItems(projectId, [cleanItem], options, progress => {
+        onProgress?.({ ...progress, stage: 'upscale', percent: 50 + Math.round(progress.percent / 2) });
+      });
+    } finally {
+      if (workId) await this.clearWork(workId).catch(() => {});
+      this.mediaWrites.delete(key);
+    }
   }
   async upscaleVideos(projectId, mediaIds, optionsOrProgress, maybeProgress) {
     if (!Array.isArray(mediaIds) || mediaIds.length === 0) throw new Error('Cần chọn ít nhất 1 video để upscale.');
@@ -419,17 +684,19 @@ export class FlowMedia {
       onProgress = typeof maybeProgress === 'function' ? maybeProgress : null;
     }
 
+    const items = await Promise.all(mediaIds.map(id => this.get(projectId, id)));
+    for (const item of items) {
+      if (item.metadata.kind !== 'video') throw new Error('Chỉ hỗ trợ upscale cho tệp video.');
+    }
+    return this.upscaleVideoItems(projectId, items, options, onProgress);
+  }
+  async upscaleVideoItems(projectId, items, options = {}, onProgress) {
     const setting = (key, min, max) => options[key] != null && Number.isFinite(Number(options[key]))
       ? Math.max(min, Math.min(max, Number(options[key]))) : DEFAULT_UPSCALE_SETTINGS[key];
     const casStrength = setting('cas', 0, 1);
     const contrast = setting('contrast', 0.5, 2);
     const saturation = setting('saturation', 0, 3);
     const brightness = setting('brightness', -1, 1);
-
-    const items = await Promise.all(mediaIds.map(id => this.get(projectId, id)));
-    for (const item of items) {
-      if (item.metadata.kind !== 'video') throw new Error('Chỉ hỗ trợ upscale cho tệp video.');
-    }
     const project = await this.projects.get(projectId), directory = project.directory;
     await mkdir(directory, { recursive: true });
 
@@ -539,7 +806,7 @@ export class FlowMedia {
       } catch (error) {
         throw new Error('Không thể upscale video: ' + error.message.slice(-300));
       } finally {
-        await rm(workDir, { recursive: true, force: true }).catch(() => {});
+        await this.clearWork(workId).catch(() => {});
       }
       const fileInfo = await stat(target);
       const upscalePrompt = item.metadata.prompt ? `[1080p] ${item.metadata.prompt}` : '[1080p]';
@@ -555,16 +822,24 @@ export class FlowMedia {
         bytes: fileInfo.size,
         createdAt: new Date().toISOString(),
         upscaled: true,
+        cleaned: isCleanedVideo(item.metadata),
         upscaleProfile: UPSCALE_PROFILE,
         resolution: '1080p',
+        ...videoOrigin(item.metadata),
         cas: casStrength,
         contrast,
         saturation,
         brightness,
         ...(item.metadata.duration !== undefined ? { duration: item.metadata.duration } : {})
       };
-      await atomicJSON(path.join(directory, upscaleId + '.json'), entry);
+      try {
+        await atomicJSON(path.join(directory, upscaleId + '.json'), entry);
+      } catch (error) {
+        await unlink(target).catch(() => {});
+        throw error;
+      }
       createdEntries.push(entry);
+      this.galleryRevision++;
 
       if (typeof onProgress === 'function') {
         const overallPercent = Math.round(((i + 1) / totalVideos) * 100);

@@ -6,7 +6,7 @@ import { FlowBrowser } from './flow-browser.js';
 
 const appRoot = fileURLToPath(new URL('../', import.meta.url));
 const toolsRoot = path.resolve(appRoot, '../tools');
-const python = path.join(toolsRoot, 'gflow-runtime', 'Scripts', 'python.exe');
+const python = path.join(toolsRoot, 'gflow-runtime-0.110.0', 'Scripts', 'python.exe');
 const worker = path.join(appRoot, 'scripts', 'gflow-worker.py');
 function creditSnapshot(result) {
   return { loggedIn: result.authenticated === true, email: result.email, credits: result.credits, creditRefreshEpoch: result.refresh_epoch_seconds };
@@ -23,6 +23,7 @@ function failure(result, exitCode, login) {
     : /Waf|Captcha|AccountChooser|Identity/.test(kind) ? 'Flow yêu cầu xác minh tài khoản hoặc trình duyệt. Hãy mở đăng nhập để kiểm tra.'
     : kind === 'VideoPreparationTimeoutError' ? 'Tài khoản này hết thời gian chuẩn bị video trước khi gửi yêu cầu tạo.'
     : kind === 'UiSelectorDriftError' ? 'Flow chưa hiển thị đúng các nút điều khiển cần thiết cho thao tác tạo video hoặc ảnh.'
+    : kind === 'FlowAppError' ? 'Google Flow gặp lỗi khi tải giao diện tác vụ.'
     : /Timeout/.test(kind) ? 'Chưa nhận được kết quả hoàn tất từ Flow. Yêu cầu có thể vẫn đang xử lý; ứng dụng không tự gửi lại.'
     : 'Flow chưa hoàn tất tác vụ. Kiểm tra model, chế độ và phiên tài khoản đã chọn.';
   const error = new Error(`${message} (${kind}, mã ${exitCode})`);
@@ -35,9 +36,10 @@ function failure(result, exitCode, login) {
 }
 export function flowFailureAction(error) {
   if (error.charged !== 'no' || error.operationId || error.hasOutput) return null;
+  if (error.kind === 'FlowAppError') return 'disable';
   if (['InsufficientCreditsError', 'RateLimitError'].includes(error.kind)) return 'cooldown';
   if (['AuthExpiredError', 'AuthMissingError'].includes(error.kind)) return 'signed_out';
-  if (['VideoPreparationTimeoutError', 'UiSelectorDriftError'].includes(error.kind)) return 'skip';
+  if (['VideoPreparationTimeoutError', 'UiSelectorDriftError', 'WafRejectionError'].includes(error.kind)) return 'skip';
   return null;
 }
 export function runGflow(args, { directory = appRoot, signal, json = true, timeout = 900000, update = () => {} } = {}) {

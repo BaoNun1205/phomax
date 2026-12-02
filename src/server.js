@@ -2,26 +2,26 @@ import http from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { closeSync, createReadStream, openSync } from 'node:fs';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseSession, parseCodexSession, publicSession, SessionStore } from './session.js';
-import { parseTelegramSettings, sendTelegramDocument } from './telegram.js';
 import { phoneUsb } from './phone-usb.js';
-import { validateBatchInput } from './protocol.js';
+import { PhoneWifi } from './phone-wifi.js';
+import { MODELS, validateBatchInput } from './protocol.js';
 import { validatePrompts } from '../public/compose.js';
 import { verifySession, withChatGPT } from './chatgpt.js';
 import { ProjectStore } from './projects.js';
 import { ChatBotStore, buildBotPayload, BOT_MODEL } from './bots.js';
-import { askGPT6 } from './responses.js';
+import { askGPT6, CODEX_MODELS, isCodexModel } from './responses.js';
 import { AGY_MODELS, agyCliStatus, askAgyCli, DEFAULT_AGY_MODEL } from './agy-cli.js';
-import { FlowAccounts, flowAccountSummary } from './flow-accounts.js';
+import { FlowAccounts, flowAccountSummary, salesFlowImageAccounts } from './flow-accounts.js';
 import { GFlow } from './gflow.js';
 import { FlowMedia, validateFlowInput } from './flow-media.js';
 import { FlowGeneration } from './flow-generation.js';
-import { needsSalesImages, ProductWorkflow, runningProduct, validateProductInput } from './product-workflow.js';
+import { needsSalesImagePrompts, needsSalesImages, needsSalesVideoScript, ProductWorkflow, queuedSalesPreparation, runningProduct, validateProductInput } from './product-workflow.js';
 import { SalesVideoQueue } from './sales-video-queue.js';
-import { productScaleRules, SalesGuide, SalesKolImages, validateSalesVideo } from './tiktok-sales.js';
+import { formatSalesDialogueForFlow, productScaleRules, SalesGuide, SalesKolImages, validateSalesVideo } from './tiktok-sales.js';
 import { runImageBatch } from './image-jobs.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -29,6 +29,11 @@ const imageName = /^[0-9a-f-]{36}\.(png|jpg|webp)$/;
 const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.mp4': 'video/mp4', '.ttf': 'font/ttf' };
 const assets = new Set(['logo.png', 'gpt.png', 'inter-regular.ttf', 'inter-medium.ttf', 'inter-semibold.ttf', 'inter-bold.ttf']);
 const SCRIPT_BACKENDS = ['auto', 'agy', 'codex'];
+const IMAGE_BACKENDS = ['gpt', 'flow'];
+const DEFAULT_FLOW_IMAGE_MODEL = 'nano2';
+const salesFlowImageModels = catalog => catalog?.image?.models.filter(model => model.aliases.length && !model.aliases.includes('image4')) ?? [];
+
+const publicImageSession = session => ({ ...publicSession(session), imageModel: session?.imageModel ?? MODELS[0] });
 
 function isCodexFallbackError(error) {
   const message = String(error?.message ?? '');
@@ -55,40 +60,71 @@ export function createApp(options = {}) {
   const dataDirectory = path.join(directory, '.data');
   const store = options.store ?? new SessionStore(dataDirectory);
   const codexStore = options.codexStore ?? new SessionStore(dataDirectory, 'codex-session.dpapi');
-  const telegramStore = options.telegramStore ?? new SessionStore(dataDirectory, 'telegram-settings.dpapi');
-  const telegramUploads = new Set();
   const usb = options.phoneUsb ?? phoneUsb;
+  const wifi = options.phoneWifi ?? new PhoneWifi();
   let usbVideo = null;
   const flowAccounts = options.flowAccounts ?? new FlowAccounts(directory);
   const flowBrowser = options.flowBrowser ?? new GFlow(flowAccounts, directory), flowBusy = new Set();
-  const flowMedia = new FlowMedia(directory), flowReady = flowMedia.recover(); flowReady.catch(() => {}); let flowActive = null, flowStarting = false;
+  const flowMedia = new FlowMedia(directory), flowReady = flowMedia.recover(); flowReady.catch(() => {});
+  let flowActive = null, flowStarting = false, startingFlowProject = null;
   const flowSummary = async () => {
     const result = flowAccountSummary(await flowAccounts.list(), id => flowBrowser.isOpen(id));
     result.accounts = result.accounts.map(account => { const runtime = flowBrowser.state?.(account.id) ?? null, busy = flowBusy.has(account.id) || runtime?.state === 'logging_in'; return { ...account, runtime, busy, autoReady: account.autoReady && !busy, autoWaitingForCredit: account.autoWaitingForCredit && !busy }; }); return result;
   };
+  async function automaticFlowPool() {
+    const [{ accounts }, cursor] = await Promise.all([flowSummary(), flowMedia.readAutoAccountCursor()]);
+    const lastIndex = accounts.findIndex(account => account.id === cursor?.id);
+    let start = lastIndex + 1;
+    // Account creation order preserves the cursor position after deletion.
+    if (lastIndex < 0 && cursor?.createdAt) start = Math.max(0, accounts.findIndex(account => account.createdAt > cursor.createdAt));
+    const pool = accounts.slice(start).concat(accounts.slice(0, start))
+      .filter(account => account.autoReady || account.autoWaitingForCredit);
+    if (!pool.some(account => account.autoReady)) throw new Error('Chưa có tài khoản Flow dùng được. Các hồ sơ chờ credit có thể thử lại sau giờ làm mới.');
+    return pool;
+  }
   const projects = new ProjectStore(directory);
   const bots = new ChatBotStore(directory), botJobs = new Map(), bootAt = Date.now();
   const scriptBackendFile = path.join(dataDirectory, 'script-backend.json');
+  const imageBackendFile = path.join(dataDirectory, 'sales-image-backend.json');
+  async function writeBackend(file, settings) {
+    const temporary = `${file}.${randomUUID()}.tmp`;
+    await mkdir(dataDirectory, { recursive: true });
+    try {
+      await writeFile(temporary, JSON.stringify(settings, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+      await rename(temporary, file);
+    } finally { await rm(temporary, { force: true }); }
+  }
+  async function readImageBackend() {
+    try {
+      const saved = JSON.parse(await readFile(imageBackendFile, 'utf8'));
+      return {
+        provider: IMAGE_BACKENDS.includes(saved?.provider) ? saved.provider : 'gpt',
+        flowModel: typeof saved?.flowModel === 'string' ? saved.flowModel : DEFAULT_FLOW_IMAGE_MODEL,
+      };
+    } catch { return { provider: 'gpt', flowModel: DEFAULT_FLOW_IMAGE_MODEL }; }
+  }
   async function readScriptBackend() {
     try {
       const saved = JSON.parse(await readFile(scriptBackendFile, 'utf8'));
       return {
         mode: SCRIPT_BACKENDS.includes(saved?.mode) ? saved.mode : 'auto',
         agyModel: AGY_MODELS.includes(saved?.agyModel) ? saved.agyModel : DEFAULT_AGY_MODEL,
+        codexModel: isCodexModel(saved?.codexModel) ? saved.codexModel : BOT_MODEL,
       };
     } catch {
-      return { mode: 'auto', agyModel: DEFAULT_AGY_MODEL };
+      return { mode: 'auto', agyModel: DEFAULT_AGY_MODEL, codexModel: BOT_MODEL };
     }
   }
   async function saveScriptBackend(input) {
     const current = await readScriptBackend();
     const mode = input?.mode === undefined ? current.mode : input.mode;
     const agyModel = input?.agyModel === undefined ? current.agyModel : input.agyModel;
+    const codexModel = input?.codexModel === undefined ? current.codexModel : input.codexModel;
     if (!SCRIPT_BACKENDS.includes(mode)) throw new Error('Chọn chế độ viết kịch bản hợp lệ.');
     if (!AGY_MODELS.includes(agyModel)) throw new Error('Chọn model Antigravity CLI hợp lệ.');
-    const next = { mode, agyModel };
-    await mkdir(dataDirectory, { recursive: true });
-    await writeFile(scriptBackendFile, JSON.stringify(next, null, 2) + '\n', 'utf8');
+    if (!isCodexModel(codexModel)) throw new Error('Chọn model Codex hợp lệ.');
+    const next = { mode, agyModel, codexModel };
+    await writeBackend(scriptBackendFile, next);
     return next;
   }
   const scriptTempRoot = path.join(dataDirectory, 'temp');
@@ -117,6 +153,7 @@ export function createApp(options = {}) {
   const salesVideoQueue = new SalesVideoQueue(productWorkflow, reserveSalesFlow, () => flowStarting || flowActive || flowBusy.size);
   const preparationQueue = new Map();
   let preparationOrder = 0, closing = false, reloading = false;
+  let imageDispatch = null, imageRetryTimer = null;
   async function latestSourceChange() {
     try {
       const sourceDir = path.join(root, 'src');
@@ -131,8 +168,12 @@ export function createApp(options = {}) {
     const records = await productWorkflow.list();
     await productWorkflow.recover(records);
     salesVideoQueue.restore(records);
-    const waiting = records.filter(product => product.status === 'queuedPreparation').sort((a, b) => a.preparationOrder - b.preparationOrder);
+    const waiting = records.filter(queuedSalesPreparation).sort((a, b) => a.preparationOrder - b.preparationOrder);
     for (const product of waiting) {
+      if (product.status === 'queuedPreparation' && !needsSalesImagePrompts(product)) {
+        product.status = 'queuedImages'; product.stage = 'Đang chờ lượt tạo ảnh.';
+        await productWorkflow.save(product);
+      }
       preparationQueue.set(product.id, product);
       preparationOrder = Math.max(preparationOrder, product.preparationOrder);
     }
@@ -156,20 +197,61 @@ export function createApp(options = {}) {
     await productReady;
     return Boolean(
       closing || reloading || operation || active || botActive || productWorkflow.active ||
-      preparationQueue.size > 0 || productWrites.size > 0 || productWorkflow.videoPreparations.size > 0 ||
-      flowStarting || flowActive || salesVideoQueue.active || flowFileWrites > 0 ||
-      flowBusy.size > 0 || telegramUploads.size > 0 ||
+      preparationQueue.size > 0 || productWrites.size > 0 || productWorkflow.promptActive || imageDispatch ||
+      flowStarting || flowActive || salesVideoQueue.active || projectActivity.images.size > 0 || projectActivity.videos.size > 0 ||
+      flowBusy.size > 0 ||
       (await flowSummary()).accounts.some(account => account.runtime?.state === 'logging_in')
     );
   }
   const capability = /^[a-f0-9]{64}$/.test(options.uiCapability ?? '') ? options.uiCapability : randomBytes(32).toString('hex');
   const jobs = new Map();
-  let active = null, operation = null, flowFileWrites = 0;
+  let active = null, operation = null;
   const controllers = new Set();
   const productWrites = new Set();
+  const projectActivity = { images: new Map(), videos: new Map(), videoEnhancements: new Map() };
+  const busyProjectMessage = 'Dự án này đang có tác vụ. Hãy chờ hoặc dừng tác vụ của dự án trước khi xóa.';
+  function currentProjectActivity() {
+    const products = new Map([...productWrites].map(id => [id, 'updating']));
+    const imageTasks = new Map([...projectActivity.images].filter(([id]) => typeof id === 'string')
+      .map(([id, count]) => [id, count === -1 ? 'deleting' : 'imageWork']));
+    const flowTasks = new Map([...projectActivity.videos].filter(([id]) => typeof id === 'string')
+      .map(([id, count]) => [id, count === -1 ? 'deleting' : 'videoWork']));
+    if (active) {
+      imageTasks.set(active.job.projectId, 'generating');
+      if (active.productId) products.set(active.productId, 'generating');
+    }
+    if (startingFlowProject) flowTasks.set(startingFlowProject.id, startingFlowProject.status);
+    if (flowActive) {
+      const status = flowActive.job.kind === 'image' ? 'generating' : 'generatingVideos';
+      flowTasks.set(flowActive.job.projectId, status);
+      if (flowActive.productId) products.set(flowActive.productId, status);
+    }
+    for (const id of projectActivity.videoEnhancements.keys()) {
+      if (typeof id === 'string') flowTasks.set(id, 'enhancingVideo');
+    }
+    const salesProducts = [
+      ...preparationQueue.values(), ...[...salesVideoQueue.entries.values()].map(({ product }) => product),
+      productWorkflow.active?.product, productWorkflow.promptActive?.product,
+      salesVideoQueue.active?.product
+    ];
+    for (const product of salesProducts) {
+      if (!product || !runningProduct(product)) continue;
+      products.set(product.id, product.status);
+    }
+    return { products: Object.fromEntries(products), images: Object.fromEntries(imageTasks), flow: Object.fromEntries(flowTasks),
+      galleryRevision: flowMedia.galleryRevision };
+  }
   const productHandle = id => salesVideoQueue.active?.product.id === id ? salesVideoQueue.active
-    : productWorkflow.videoPreparations.get(id) ?? (productWorkflow.active?.product.id === id ? productWorkflow.active : null);
-  const publicProduct = ({ source, referenceLock, inputHash, rawScript, rawVideoScript, priceVoice, videoQueue, preparationOrder, ...product }) => ({ ...product, stage: salesVideoQueue.stage(product), ...(!product.settings && source && { rawScript, source: { botName: source.botName, files: source.files } }), ...(product.template && { template: { index: product.template.index, name: product.template.name } }) });
+    : [productWorkflow.promptActive, productWorkflow.active].find(handle => handle?.product.id === id);
+  const publicProduct = ({ source, referenceLock, inputHash, rawScript, rawVideoScript, priceVoice, videoQueue, videoPreparation, preparationOrder, ...product }) => ({
+    ...product,
+    stage: salesVideoQueue.stage(product),
+    ...(product.settings && product.videos && {
+      videos: product.videos.map(video => ({ ...video, prompt: formatSalesDialogueForFlow(video.prompt, product.settings.duration) })),
+    }),
+    ...(!product.settings && source && { rawScript, source: { botName: source.botName, files: source.files } }),
+    ...(product.template && { template: { index: product.template.index, name: product.template.name } }),
+  });
   async function productWithCurrentNotice(value) {
     const product = publicProduct(value);
     if (!product.error || value.videoQueue || !product.flowJobId || !product.flowProjectId || runningProduct(product)) return product;
@@ -184,13 +266,51 @@ export function createApp(options = {}) {
   }
   const publicGuide = ({ instructions, master, templateFile, templates }) => ({ instructions, master, templateFile, productScaleRules, templates: templates.map(({ index, name }) => ({ index, name })) });
   function kickPreparation() {
-    if (operation || closing) return;
-    const next = preparationQueue.values().next().value;
+    if (closing) return;
+    const waiting = [...preparationQueue.values()].filter(product => product && !productWrites.has(product.id));
+    if (!productWorkflow.promptActive) {
+      const next = waiting.find(product => product.status === 'queuedPreparation' || product.status === 'queuedVideoPrompts');
+      if (next) {
+        preparationQueue.delete(next.id);
+        if (next.status === 'queuedPreparation') productWorkflow.startSalesImagePrompts(next, productScriptSession);
+        else productWorkflow.startSalesVideoPrompts(next, productScriptSession);
+        productWorkflow.promptActive.done.then(() => {
+          if (next.status === 'queuedImages') preparationQueue.set(next.id, next);
+        }, error => console.error('Không lưu được trạng thái viết prompt:', error.message)).finally(kickPreparation);
+      }
+    }
+    if (operation || imageDispatch || imageRetryTimer) return;
+    const next = waiting.find(product => product.status === 'queuedImages');
     if (!next) return;
-    preparationQueue.delete(next.id);
+    imageDispatch = dispatchSalesImages(next).catch(error => console.error('Không chuẩn bị được lượt tạo ảnh:', error.message)).finally(() => {
+      imageDispatch = null;
+      kickPreparation();
+    });
+  }
+  async function dispatchSalesImages(product) {
+    let session, failure;
+    try { session = await productImageSession(); }
+    catch (error) { failure = error; }
+    if (closing || operation || preparationQueue.get(product.id) !== product || productWrites.has(product.id)) return;
+    const release = session?.tryReserve?.();
+    if (session?.tryReserve && !release) {
+      imageRetryTimer = setTimeout(() => { imageRetryTimer = null; kickPreparation(); }, 1000);
+      imageRetryTimer.unref();
+      return;
+    }
+    preparationQueue.delete(product.id);
     operation = 'product';
-    productWorkflow.startSales(next, productSessions);
-    followProduct();
+    productWorkflow.startSalesImages(product, () => {
+      if (failure) throw failure;
+      return release ? { ...session, reserve: undefined } : session;
+    });
+    followProduct(release);
+  }
+  async function queuePreparation(product, status, stage) {
+    product.preparationOrder = ++preparationOrder;
+    product.status = status; product.stage = stage; delete product.error;
+    await productWorkflow.save(product);
+    preparationQueue.set(product.id, product);
   }
   function finishOperation() {
     operation = null;
@@ -201,8 +321,8 @@ export function createApp(options = {}) {
     if (!next) return;
     productWrites.add(id);
     preparationQueue.set(id, null);
-    const { preparationOrder, ...product } = next;
-    product.status = 'cancelled'; product.stage = 'Đã rời hàng chờ tạo ảnh.';
+    const { preparationOrder, videoPreparation, ...product } = next;
+    product.status = 'cancelled'; product.stage = next.status === 'queuedImages' ? 'Đã rời hàng chờ tạo ảnh.' : 'Đã rời hàng chờ viết prompt.';
     try {
       await productWorkflow.save(product);
       preparationQueue.delete(id);
@@ -212,14 +332,54 @@ export function createApp(options = {}) {
       throw error;
     } finally { productWrites.delete(id); kickPreparation(); }
   }
-  function followProduct() {
+  function followProduct(release) {
     const handle = productWorkflow.active;
-    if (!handle) { botBusyId = null; finishOperation(); return; }
+    if (!handle) { release?.(); botBusyId = null; finishOperation(); return; }
     controllers.add(handle.controller);
-    const finish = () => { controllers.delete(handle.controller); botBusyId = null; finishOperation(); };
+    const finish = () => { release?.(); controllers.delete(handle.controller); botBusyId = null; finishOperation(); };
     handle.done.then(finish, finish);
   }
-  async function productImageSession() {
+  async function productImageSession(sales = true) {
+    if (sales) {
+      const { provider, flowModel } = await readImageBackend();
+      if (provider === 'flow') {
+        const [catalog, accounts] = await Promise.all([flowBrowser.catalog(), flowAccounts.list()]);
+        if (!salesFlowImageModels(catalog).some(model => model.aliases.includes(flowModel))) throw new Error('Chọn lại mô hình tạo ảnh Google Flow trong Tài khoản → Codex & CLI.');
+        const candidates = salesFlowImageAccounts(accounts);
+        const [account] = candidates;
+        if (candidates.length !== 1 || !['ready', 'unknown_credits', 'empty'].includes(candidates[0].status)) {
+          const label = candidates.length === 1 ? account.name : '1';
+          throw new Error(`Kết nối và kiểm tra tài khoản Google Flow tên “${label}” trong Tài khoản → Google Flow.`);
+        }
+        let projectId;
+        const tryReserve = () => {
+          if (flowStarting || flowBusy.has(account.id) || flowBrowser.state?.(account.id)?.state === 'logging_in') return null;
+          flowBusy.add(account.id);
+          return () => { flowBusy.delete(account.id); salesVideoQueue.kick(); };
+        };
+        return {
+          imageModel: flowModel, imageCatalog: catalog, tryReserve,
+          reserve() {
+            const release = tryReserve();
+            if (!release) throw new Error(`Tài khoản Google Flow “${account.name}” đang bận. Hãy thử lại khi tác vụ hiện tại hoàn tất.`);
+            return release;
+          },
+          async generate(input, signal, update) {
+            try {
+              const result = await flowMedia.generateImage(input, account.id, projectId,
+                args => flowBrowser.generate(account.id, args, signal, stage => { if (typeof stage === 'string') update(stage); }));
+              projectId = result.projectId ?? projectId;
+              return result;
+            } catch (error) {
+              if (/AuthExpired|AuthMissing|SignedOut/.test(error.kind ?? '')) {
+                await flowAccounts.checked(account.id, { loggedIn: false, credits: null }).catch(() => {});
+              }
+              throw error;
+            }
+          },
+        };
+      }
+    }
     const image = await store.read();
     if (!image || image.expiresAt !== undefined && image.expiresAt <= Date.now()) throw new Error('Thêm phiên ChatGPT còn hạn trong Tài khoản → ChatGPT để tạo ảnh.');
     return image;
@@ -229,7 +389,7 @@ export function createApp(options = {}) {
     const codexValid = Boolean(codex && (codex.expiresAt === undefined || codex.expiresAt > Date.now()));
     if (backend.mode === 'codex') {
       if (!codexValid) throw new Error('Kết nối phiên còn hạn trong Tài khoản → Codex để viết kịch bản.');
-      return codex;
+      return { ...codex, codexModel: backend.codexModel };
     }
     if (backend.mode === 'agy') {
       if (!agy.ready) throw new Error('Chưa tìm thấy Antigravity CLI (agy) trên máy.');
@@ -239,8 +399,8 @@ export function createApp(options = {}) {
     if (agy.ready) return { token: '__agy_cli__' };
     throw new Error('Kết nối Codex hoặc Antigravity CLI trong Tài khoản → Codex để viết kịch bản.');
   }
-  async function productSessions() {
-    const [codex, image] = await Promise.all([productScriptSession(), productImageSession()]);
+  async function productSessions(sales = true) {
+    const [codex, image] = await Promise.all([productScriptSession(), productImageSession(sales)]);
     return { codex, image };
   }
   async function reserveSalesFlow(value) {
@@ -251,9 +411,9 @@ export function createApp(options = {}) {
     try {
       const catalog = await flowBrowser.catalog();
       const settings = validateSalesVideo(value, catalog);
-      const pool = (await flowSummary()).accounts.filter(account => settings.accountId === 'auto' ? account.autoReady || account.autoWaitingForCredit
-        : account.id === settings.accountId && account.enabled && !account.busy && (['ready', 'unknown_credits'].includes(account.status) || account.status === 'empty' && Date.parse(account.creditRefreshAt) <= Date.now()));
-      if (!pool.length || settings.accountId === 'auto' && !pool.some(account => account.autoReady)) throw new Error('Chưa có tài khoản Flow dùng được. Các hồ sơ chờ credit có thể thử lại sau giờ làm mới.');
+      const pool = settings.accountId === 'auto' ? await automaticFlowPool() : (await flowSummary()).accounts.filter(account =>
+        account.id === settings.accountId && account.enabled && !account.busy && (['ready', 'unknown_credits'].includes(account.status) || account.status === 'empty' && Date.parse(account.creditRefreshAt) <= Date.now()));
+      if (!pool.length) throw new Error('Chưa có tài khoản Flow dùng được. Các hồ sơ chờ credit có thể thử lại sau giờ làm mới.');
       for (const account of pool) { flowBusy.add(account.id); locked.push(account.id); }
       return { catalog, pool, release };
     } catch (error) { release(); throw error; }
@@ -262,11 +422,26 @@ export function createApp(options = {}) {
     response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
     response.end(JSON.stringify(data));
   };
-  async function writeFlowFiles(response, run) {
-    if (operation === 'deleting-product') return send(response, 409, { error: 'Đang xóa bộ sản phẩm. Hãy đợi một chút.' });
-    flowFileWrites++;
+  function holdProjects(targets, deleting = false) {
+    const projects = targets.filter(([, id]) => id != null).map(([kind, id]) => [projectActivity[kind], id]);
+    if (closing || projects.some(([activity, id]) => activity.get(id) === -1 || (deleting && activity.has(id)))) return null;
+    for (const [activity, id] of projects) activity.set(id, deleting ? -1 : (activity.get(id) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const [activity, id] of projects) {
+        const count = activity.get(id);
+        if (count > 1) activity.set(id, count - 1);
+        else activity.delete(id);
+      }
+    };
+  }
+  async function withProjectFiles(response, targets, run, deleting = false) {
+    const release = holdProjects(targets, deleting);
+    if (!release) return send(response, 409, { error: deleting ? busyProjectMessage : 'Dự án này đang được xóa hoặc ứng dụng đang khởi động lại.' });
     try { return await run(); }
-    finally { flowFileWrites--; }
+    finally { release(); }
   }
   async function sendMediaOperation(request, response, run) {
     if (!request.headers.accept?.includes('text/event-stream')) {
@@ -329,20 +504,12 @@ export function createApp(options = {}) {
         response.writeHead(200, { 'Content-Type': mime[path.extname(route)] });
         return response.end(await readFile(path.join(root, 'public/assets', route.slice(8))));
       }
-      if (route === '/api/settings/telegram' && request.method === 'GET') {
-        const settings = await telegramStore.read();
-        return send(response, 200, { configured: Boolean(settings), chatId: settings?.chatId ?? '' });
-      }
-      if (route === '/api/settings/telegram' && request.method === 'PUT') {
-        const body = await readJSON(request, 4096);
-        const tokenProvided = typeof body?.token === 'string' && body.token.trim();
-        const savedToken = tokenProvided ? undefined : (await telegramStore.read())?.token;
-        const settings = parseTelegramSettings(body, savedToken);
-        await telegramStore.save(settings);
-        return send(response, 200, { configured: true, chatId: settings.chatId });
-      }
       if (request.method === 'GET' && route === '/api/session') {
-        return send(response, 200, publicSession(await store.read()));
+        return send(response, 200, publicImageSession(await store.read()));
+      }
+      if (route === '/api/project-activity' && request.method === 'GET') {
+        await productReady;
+        return send(response, 200, currentProjectActivity());
       }
       if (route === '/api/status' && request.method === 'GET') {
         const [busy, latestSourceAt] = await Promise.all([isBusy(), latestSourceChange()]);
@@ -375,25 +542,23 @@ export function createApp(options = {}) {
       if (route === '/api/flow/projects' && request.method === 'POST') return send(response, 201, { project: await flowMedia.projects.create((await readJSON(request))?.name) });
       const flowProjectMatch = /^\/api\/flow\/projects\/([^/]+)$/.exec(route);
       if (flowProjectMatch && request.method === 'DELETE') {
-        if (flowStarting || flowActive) return send(response, 409, { error: 'Chờ tác vụ Flow hoàn tất hoặc dừng tác vụ trước khi xóa dự án.' });
-        flowStarting = true;
-        try {
-          await requireStandaloneProject(flowMedia.projects, 'videos', flowProjectMatch[1]);
-          await flowMedia.removeProject(flowProjectMatch[1]);
-          return send(response, 200, { deleted: flowProjectMatch[1] });
-        }
-        finally { flowStarting = false; salesVideoQueue.kick(); }
+        const id = flowProjectMatch[1];
+        return await withProjectFiles(response, [['videos', id]], async () => {
+          await requireStandaloneProject(flowMedia.projects, 'videos', id);
+          await flowMedia.removeProject(id);
+          return send(response, 200, { deleted: id });
+        }, true);
       }
       if (route === '/api/flow/media' && request.method === 'GET') return send(response, 200, { media: await flowMedia.list(url.searchParams.get('project') ?? 'default') });
       if (route === '/api/flow/merge-videos' && request.method === 'POST') {
         const body = await readJSON(request, 1024 * 1024);
         const { projectId = 'default', mediaIds } = body ?? {};
-        return await writeFlowFiles(response, async () => send(response, 201, { media: await flowMedia.mergeVideos(projectId, mediaIds) }));
+        return await withProjectFiles(response, [['videos', projectId]], async () => send(response, 201, { media: await flowMedia.mergeVideos(projectId, mediaIds) }));
       }
       if (route === '/api/flow/remove-watermark' && request.method === 'POST') {
         const body = await readJSON(request, 1024 * 1024);
         const { projectId = 'default', mediaIds } = body ?? {};
-        return await writeFlowFiles(response, () => sendMediaOperation(request, response, progress => flowMedia.removeWatermarks(projectId, mediaIds, progress)));
+        return await withProjectFiles(response, [['videos', projectId]], () => sendMediaOperation(request, response, progress => flowMedia.removeWatermarks(projectId, mediaIds, progress)));
       }
       if (route === '/api/flow/upscale-video' && request.method === 'POST') {
         const body = await readJSON(request, 1024 * 1024);
@@ -404,7 +569,12 @@ export function createApp(options = {}) {
           saturation: body?.saturation ?? body?.options?.saturation,
           brightness: body?.brightness ?? body?.options?.brightness
         };
-        return await writeFlowFiles(response, () => sendMediaOperation(request, response, progress => flowMedia.upscaleVideos(projectId, mediaIds, options, progress)));
+        return await withProjectFiles(response, [['videos', projectId]], () => sendMediaOperation(request, response, progress => flowMedia.upscaleVideos(projectId, mediaIds, options, progress)));
+      }
+      if (route === '/api/flow/enhance-video' && request.method === 'POST') {
+        const { projectId = 'default', mediaId, options } = await readJSON(request, 4096) ?? {};
+        return await withProjectFiles(response, [['videos', projectId], ['videoEnhancements', projectId]], () =>
+          sendMediaOperation(request, response, progress => flowMedia.enhanceVideo(projectId, mediaId, options ?? {}, progress)));
       }
       const flowMediaMatch = /^\/api\/flow\/media\/([^/]+)\/([^/]+)$/.exec(route);
       if (flowMediaMatch && request.method === 'GET') {
@@ -414,9 +584,8 @@ export function createApp(options = {}) {
         const stream = createReadStream(item.file); stream.on('error', () => response.destroy()); response.on('close', () => stream.destroy()); return stream.pipe(response);
       }
       if (flowMediaMatch && request.method === 'DELETE') {
-        if (telegramUploads.has(`${route}/telegram`)) return send(response, 409, { error: 'Video này đang được gửi qua Telegram.' });
         if (usbVideo === route) return send(response, 409, { error: 'Video này đang được gửi qua USB.' });
-        return await writeFlowFiles(response, async () => {
+        return await withProjectFiles(response, [['videos', flowMediaMatch[1]]], async () => {
           await flowMedia.remove(flowMediaMatch[1], flowMediaMatch[2]);
           return send(response, 200, { deleted: flowMediaMatch[2] });
         });
@@ -424,35 +593,30 @@ export function createApp(options = {}) {
       if (route === '/api/phone-usb' && request.method === 'GET') {
         return send(response, 200, await usb.list());
       }
+      const wifiMediaMatch = /^\/api\/flow\/media\/([^/]+)\/([^/]+)\/phone-wifi$/.exec(route);
+      if (wifiMediaMatch && request.method === 'POST') {
+        const { address } = await readJSON(request, 4096) ?? {};
+        const [, projectId, mediaId] = wifiMediaMatch;
+        const readVideo = async () => {
+          const item = await flowMedia.get(projectId, mediaId);
+          if (item.metadata.kind !== 'video' || path.extname(item.file) !== '.mp4') throw new Error('Chỉ có thể gửi video MP4 qua Wi-Fi.');
+          return item;
+        };
+        return send(response, 201, await wifi.share(readVideo, address));
+      }
       const usbMediaMatch = /^\/api\/flow\/media\/([^/]+)\/([^/]+)\/phone-usb$/.exec(route);
       if (usbMediaMatch && request.method === 'POST') {
         const { deviceId } = await readJSON(request, 4096) ?? {};
         if (typeof deviceId !== 'string' || !deviceId || deviceId.length > 1024 || deviceId.includes('\0')) throw new Error('Hãy chọn điện thoại nhận video.');
         if (usbVideo) return send(response, 409, { error: 'Đang gửi video qua USB. Hãy đợi lượt gửi hoàn tất.' });
         const [, projectId, mediaId] = usbMediaMatch;
-        return await writeFlowFiles(response, async () => {
+        return await withProjectFiles(response, [['videos', projectId]], async () => {
           usbVideo = route.slice(0, -'/phone-usb'.length);
           try {
             const item = await flowMedia.get(projectId, mediaId);
             if (item.metadata.kind !== 'video' || path.extname(item.file) !== '.mp4') throw new Error('Chỉ có thể gửi video MP4 qua USB.');
             return send(response, 200, await usb.send(deviceId, item.file));
           } finally { usbVideo = null; }
-        });
-      }
-      const telegramMediaMatch = /^\/api\/flow\/media\/([^/]+)\/([^/]+)\/telegram$/.exec(route);
-      if (telegramMediaMatch && request.method === 'POST') {
-        const [, projectId, mediaId] = telegramMediaMatch;
-        if (telegramUploads.has(route)) return send(response, 409, { error: 'Video này đang được gửi qua Telegram.' });
-        return await writeFlowFiles(response, async () => {
-          telegramUploads.add(route);
-          try {
-            const item = await flowMedia.get(projectId, mediaId);
-            if (item.metadata.kind !== 'video') throw new Error('Chỉ có thể gửi video qua nút này.');
-            const settings = await telegramStore.read();
-            if (!settings) throw new Error('Hãy lưu Bot Token và Chat ID trong Cài đặt trước khi gửi.');
-            await sendTelegramDocument(settings, item, options.telegramFetch);
-            return send(response, 200, { ok: true });
-          } finally { telegramUploads.delete(route); }
         });
       }
       const flowMediaActionMatch = /^\/api\/flow\/media\/([^/]+)\/([^/]+)\/(open|reveal)$/.exec(route);
@@ -493,12 +657,16 @@ export function createApp(options = {}) {
       if (route === '/api/flow/jobs' && request.method === 'POST') {
         if (flowStarting || flowActive) return send(response, 409, { error: 'Đang có tác vụ Flow. Hãy chờ hoặc dừng tác vụ đó.' });
         flowStarting = true; const locked = []; let handedOff = false;
+        let salesLock, releaseProject;
         try {
           await flowReady; const value = await readJSON(request, 32 * 1024 * 1024), accountId = value?.accountId, automatic = accountId === 'auto';
+          const projectId = value?.projectId ?? 'default';
+          releaseProject = holdProjects([['videos', projectId]]);
+          if (!releaseProject) return send(response, 409, { error: 'Dự án này đang được xóa hoặc ứng dụng đang khởi động lại.' });
+          if (typeof projectId === 'string') startingFlowProject = { id: projectId, status: value?.kind === 'image' ? 'generating' : 'generatingVideos' };
           let pool;
           if (automatic) {
-            pool = (await flowSummary()).accounts.filter(account => account.autoReady || account.autoWaitingForCredit);
-            if (!pool.some(account => account.autoReady)) throw new Error('Chưa có tài khoản Flow dùng được. Các hồ sơ chờ credit có thể thử lại sau giờ làm mới.');
+            pool = await automaticFlowPool();
           } else {
             const account = await flowAccounts.get(accountId);
             if (flowBusy.has(accountId) || flowBrowser.state?.(accountId)?.state === 'logging_in') return send(response, 409, { error: 'Tài khoản đang đăng nhập hoặc kiểm tra credit.' });
@@ -507,10 +675,27 @@ export function createApp(options = {}) {
           }
           for (const account of pool) { flowBusy.add(account.id); locked.push(account.id); }
           const input = validateFlowInput(value, await flowBrowser.catalog());
-          const context = await flowMedia.createJob(input, accountId, value.projectId ?? 'default'), { job } = context, controller = new AbortController();
+          const controller = new AbortController();
+          if (input.kind === 'video' && value.salesProductId !== undefined && input.items) {
+            const id = value.salesProductId;
+            if (productWrites.has(id) || productHandle(id)) return send(response, 409, { error: 'Bộ KOL Review đang được xử lý.' });
+            productWrites.add(id); salesLock = id;
+            const product = await productWorkflow.get(id);
+            if (product.flowProjectId !== value.projectId || !product.settings || runningProduct(product) || needsSalesImages(product)) {
+              throw new Error('Cần mở đúng bộ KOL Review và lưu đủ ảnh mới trước khi tạo video.');
+            }
+            response.once('close', () => { if (!response.writableEnded) controller.abort(); });
+            await productWorkflow.refreshSalesFlowInput(product, input.items, value.items.map(item => item.salesIndex), () => {
+              startingFlowProject.status = 'writingVideos';
+              return productScriptSession();
+            }, controller.signal);
+            startingFlowProject.status = 'generatingVideos';
+            controller.signal.throwIfAborted();
+          }
+          const context = await flowMedia.createJob(input, accountId, projectId), { job } = context;
           const generation = new FlowGeneration(flowAccounts, flowBrowser, flowMedia, pool, automatic);
           job.automatic = automatic; job.accountPool = pool.map(({ id, name }) => ({ id, name })); await flowMedia.saveJob(job);
-          const handle = { job, controller, done: null }; flowActive = handle; controllers.add(controller);
+          const handle = { job, controller, done: null, productId: context.project.productId }; flowActive = handle; controllers.add(controller);
           handedOff = true;
           handle.done = Promise.resolve().then(async () => {
             let current;
@@ -533,11 +718,20 @@ export function createApp(options = {}) {
               if (job.status === 'success') { try { await flowMedia.clearWork(job.id); } catch { job.warning = 'Kết quả đã lưu; chưa dọn được tệp tải tạm của tác vụ.'; } }
               await generation.updateCredits(controller.signal);
               try { await flowMedia.saveJob(job); } catch { job.error = (job.error ?? '') + ' Chưa lưu được trạng thái tác vụ vào máy.'; }
+              releaseProject();
               for (const id of locked) flowBusy.delete(id); controllers.delete(controller); flowActive = null; salesVideoQueue.kick();
             }
           });
           return send(response, 202, { job });
-        } finally { if (!handedOff) for (const id of locked) flowBusy.delete(id); flowStarting = false; salesVideoQueue.kick(); }
+        } finally {
+          startingFlowProject = null;
+          if (salesLock !== undefined) productWrites.delete(salesLock);
+          if (!handedOff) {
+            releaseProject?.();
+            for (const id of locked) flowBusy.delete(id);
+          }
+          flowStarting = false; salesVideoQueue.kick(); kickPreparation();
+        }
       }
       if (route === '/api/flow/accounts' && request.method === 'GET') return send(response, 200, await flowSummary());
       if (route === '/api/flow/accounts' && request.method === 'POST') {
@@ -545,7 +739,7 @@ export function createApp(options = {}) {
         const account = await flowAccounts.create(await readJSON(request)); return send(response, 201, { account, ...await flowSummary() });
       }
       if (route === '/api/flow/accounts/cleanup' && request.method === 'POST') {
-        if (operation || flowStarting || flowActive || flowFileWrites || flowBusy.size) return send(response, 409, { error: 'Chờ tác vụ hiện tại hoàn tất trước khi dọn dẹp.' });
+        if (operation || flowStarting || flowActive || projectActivity.videos.size || flowBusy.size) return send(response, 409, { error: 'Chờ tác vụ hiện tại hoàn tất trước khi dọn dẹp.' });
         operation = 'cleaning-flow-cache'; flowStarting = true;
         try {
           const summary = await flowSummary();
@@ -582,7 +776,7 @@ export function createApp(options = {}) {
       if (route === '/api/codex-session') {
         if (request.method === 'GET') return send(response, 200, publicSession(await codexStore.read()));
         if (['POST', 'DELETE'].includes(request.method)) {
-          if (operation) return send(response, 409, { error: 'Chờ tác vụ hiện tại hoàn tất trước khi đổi phiên Codex.' });
+          if (operation || productWorkflow.promptActive) return send(response, 409, { error: 'Chờ tác vụ hiện tại hoàn tất trước khi đổi phiên Codex.' });
           operation = 'codex-session';
           try {
             if (request.method === 'DELETE') { await codexStore.remove(); return send(response, 200, { connected: false }); }
@@ -595,19 +789,54 @@ export function createApp(options = {}) {
       if (route === '/api/script-backend') {
         if (request.method === 'GET') {
           const [backend, codex, agy] = await Promise.all([readScriptBackend(), codexStore.read(), agyCliStatus()]);
-          return send(response, 200, { ...backend, codex: publicSession(codex), agy });
+          return send(response, 200, { ...backend, codexModels: CODEX_MODELS, codex: publicSession(codex), agy });
         }
         if (request.method === 'PUT') {
-          if (operation) return send(response, 409, { error: 'Chờ tác vụ hiện tại hoàn tất trước khi đổi cấu hình viết kịch bản.' });
-          const next = await saveScriptBackend(await readJSON(request));
-          const [codex, agy] = await Promise.all([codexStore.read(), agyCliStatus()]);
-          return send(response, 200, { ...next, codex: publicSession(codex), agy });
+          const input = await readJSON(request);
+          if (operation || productWorkflow.promptActive) return send(response, 409, { error: 'Chờ tác vụ hiện tại hoàn tất trước khi đổi cấu hình viết kịch bản.' });
+          operation = 'script-backend';
+          try {
+            const next = await saveScriptBackend(input);
+            const [codex, agy] = await Promise.all([codexStore.read(), agyCliStatus()]);
+            return send(response, 200, { ...next, codexModels: CODEX_MODELS, codex: publicSession(codex), agy });
+          } finally { finishOperation(); }
+        }
+      }
+      if (route === '/api/sales/image-backend') {
+        if (request.method === 'GET') {
+          const [backend, catalog] = await Promise.all([readImageBackend(), flowBrowser.catalog().catch(() => null)]);
+          const flowModels = salesFlowImageModels(catalog).map(model => ({ id: model.aliases[0], label: model.label.split(' (labs last showed')[0] }));
+          const flowAspects = catalog?.image?.aspects.map(aspect => aspect.ratio) ?? [];
+          return send(response, 200, { ...backend, flowModels, flowAspects });
+        }
+        if (request.method === 'PUT') {
+          const input = await readJSON(request, 4096);
+          if (operation) return send(response, 409, { error: 'Chờ tác vụ hiện tại hoàn tất trước khi đổi nguồn tạo ảnh.' });
+          operation = 'image-backend';
+          try {
+            const current = await readImageBackend();
+            const { provider = current.provider, flowModel = current.flowModel } = input ?? {};
+            if (!IMAGE_BACKENDS.includes(provider)) throw new Error('Chọn nguồn tạo ảnh hợp lệ.');
+            if ((provider === 'flow' || input?.flowModel !== undefined) &&
+                !salesFlowImageModels(await flowBrowser.catalog()).some(model => model.aliases[0] === flowModel)) {
+              throw new Error('Chọn mô hình tạo ảnh Google Flow hợp lệ.');
+            }
+            const next = { provider, flowModel };
+            await writeBackend(imageBackendFile, next);
+            return send(response, 200, next);
+          } finally { finishOperation(); }
         }
       }
       if (route === '/api/products' && request.method === 'GET') {
         await productReady;
         const records = (await productWorkflow.list(url.searchParams.get('bot'))).filter(product => !url.searchParams.has('project') || product.projectId === url.searchParams.get('project'));
-        return send(response, 200, { products: records.map(({ id, botId, name, channelId, status, stage, completed, createdAt, projectId, conversationId, videos }) => ({ id, botId, name, channelId, status, stage: salesVideoQueue.stage({ id, status, stage }), completed, createdAt, projectId, conversationId, videoCount: (videos ?? []).filter(item => item.status === 'success').length })) });
+        const products = await Promise.all(records.map(async product => {
+          const { id, botId, name, channelId, status, completed, createdAt, projectId, flowProjectId, conversationId, videos } = product;
+          return { id, botId, name, channelId, status, stage: salesVideoQueue.stage(product), completed, createdAt, projectId, flowProjectId,
+            conversationId, videoCount: (videos ?? []).filter(item => item.status === 'success').length,
+            finishedVideoCount: await flowMedia.finishedSalesVideos(product).catch(() => 0) };
+        }));
+        return send(response, 200, { products });
       }
       if (route === '/api/sales/guide' && request.method === 'GET') return send(response, 200, publicGuide(await salesGuide.get()));
       if (route === '/api/sales/guide' && request.method === 'PUT') return send(response, 200, publicGuide(await salesGuide.save(await readJSON(request, 2 * 1024 * 1024))));
@@ -655,7 +884,7 @@ export function createApp(options = {}) {
         operation = 'product'; botBusyId = input.botId;
         productWrites.add(input.requestId);
         try {
-          const sessions = await productSessions();
+          const sessions = await productSessions(false);
           const product = await productWorkflow.create(input, sessions);
           followProduct(); return send(response, 202, { product: publicProduct(product) });
         } catch (error) { botBusyId = null; finishOperation(); throw error; }
@@ -673,17 +902,19 @@ export function createApp(options = {}) {
           finally { productWrites.delete(id); }
         }
         if (!action && request.method === 'DELETE') {
-          if (operation || productWrites.has(id) || flowStarting || flowActive || flowFileWrites || productHandle(id)) return send(response, 409, { error: 'Chờ hoặc dừng tác vụ trước khi xóa bộ sản phẩm.' });
-          operation = 'deleting-product'; flowStarting = true;
+          if (closing || productWrites.has(id) || productHandle(id) || preparationQueue.has(id)) return send(response, 409, { error: busyProjectMessage });
           productWrites.add(id);
           try {
             const product = await productWorkflow.get(id).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
-            if (product) await productWorkflow.remove(product);
-            salesVideoQueue.remove(id);
-            return send(response, 200, { deleted: id });
-          } finally { productWrites.delete(id); flowStarting = false; finishOperation(); salesVideoQueue.kick(); }
+            if (productHandle(id) || (product && runningProduct(product))) return send(response, 409, { error: busyProjectMessage });
+            return await withProjectFiles(response, [['images', product?.projectId], ['videos', product?.flowProjectId]], async () => {
+              if (product) await productWorkflow.remove(product);
+              salesVideoQueue.remove(id);
+              return send(response, 200, { deleted: id });
+            }, true);
+          } finally { productWrites.delete(id); }
         }
-        const rewriteVideoPrompts = action === 'video-prompts' && imageIndex === undefined;
+        const rewriteVideoPrompts = action === 'video-prompts';
         if (request.method === 'POST' && (rewriteVideoPrompts || action === 'resume' || (action === 'videos' && imageIndex !== undefined))) {
           if (closing || productWrites.has(id) || productHandle(id)) return send(response, 409, { error: 'Bộ này đang được xử lý. Hãy chờ hoặc dừng tác vụ của bộ này.' });
           productWrites.add(id);
@@ -691,26 +922,18 @@ export function createApp(options = {}) {
             const product = await productWorkflow.get(id);
             if (runningProduct(product)) return send(response, 409, { error: 'Bộ này vẫn có tác vụ đang chạy hoặc đang chờ lượt.' });
             if (rewriteVideoPrompts) {
-              const session = await productScriptSession();
-              if (closing) return send(response, 409, { error: 'Ứng dụng đang khởi động lại.' });
-              return send(response, 202, { product: publicProduct(productWorkflow.rewriteSalesVideoPrompts(product, session)) });
+              const videoIndex = imageIndex === undefined ? undefined : Number(imageIndex);
+              productWorkflow.salesVideoRewriteTargets(product, videoIndex);
+              product.videoPreparation = { index: videoIndex, rewrite: true };
+              await queuePreparation(product, 'queuedVideoPrompts', 'Đang chờ lượt viết lại prompt video.');
+              return send(response, 202, { product: publicProduct(product) });
             }
             const input = await readJSON(request);
             if (closing) return send(response, 409, { error: 'Ứng dụng đang khởi động lại.' });
             if (action === 'resume' && imageIndex === undefined && product.settings && needsSalesImages(product)) {
-              const hasRevisions = product.items.some(item => item.revision);
-              product.preparationOrder = ++preparationOrder;
-              product.status = 'queuedPreparation';
-              product.stage = hasRevisions ? 'Đang chờ lượt chỉnh ảnh.' : 'Đang chờ lượt tạo các ảnh còn thiếu.';
-              delete product.error;
-              preparationQueue.set(id, null);
-              try {
-                await productWorkflow.save(product);
-                preparationQueue.set(id, product);
-              } catch (error) {
-                preparationQueue.delete(id);
-                throw error;
-              }
+              const needsPrompts = needsSalesImagePrompts(product);
+              await queuePreparation(product, needsPrompts ? 'queuedPreparation' : 'queuedImages',
+                needsPrompts ? 'Đang chờ lượt viết prompt ảnh.' : 'Đang chờ lượt tạo các ảnh còn thiếu.');
               return send(response, 202, { product: publicProduct(product) });
             }
             const value = product.settings ? { ...product.settings, accountId: input?.accountId ?? product.settings.accountId } : input?.settings;
@@ -719,10 +942,16 @@ export function createApp(options = {}) {
               if (product.completed !== 7 || !Number.isInteger(input?.templateIndex)) throw new Error('Bộ cũ cần đủ 7 ảnh và một mẫu video để tiếp tục.');
               await productWorkflow.upgradeSales(product, settings, await salesGuide.get(), input.templateIndex);
             }
-            const sessions = product.videos.length ? {} : { codex: await productScriptSession() };
+            const videoIndex = imageIndex === undefined ? undefined : Number(imageIndex);
             if (closing) return send(response, 409, { error: 'Ứng dụng đang khởi động lại.' });
-            const result = await productWorkflow.resumeSales(product, sessions, settings, imageIndex === undefined ? undefined : Number(imageIndex), input?.prompt);
-            return send(response, 202, { product: publicProduct(result) });
+            const index = productWorkflow.prepareSalesResume(product, settings, videoIndex, input?.prompt);
+            if (needsSalesVideoScript(product, index)) {
+              product.videoPreparation = { index };
+              await queuePreparation(product, 'queuedVideoPrompts', 'Đang chờ lượt viết prompt video.');
+            } else {
+              await productWorkflow.prepareVideos(product, undefined, new AbortController().signal, index);
+            }
+            return send(response, 202, { product: publicProduct(product) });
           } finally {
             productWrites.delete(id);
             kickPreparation();
@@ -731,7 +960,7 @@ export function createApp(options = {}) {
         const handle = productHandle(id);
         const product = handle?.product ?? await productWorkflow.get(id);
         if (!action && request.method === 'GET') {
-          if (handle && (!runningProduct(product) || handle === productWorkflow.videoPreparations.get(id) && product.status === 'queuedVideos')) await handle.done;
+          if (handle && (!runningProduct(product) || handle === productWorkflow.promptActive && ['queuedImages', 'queuedVideos'].includes(product.status))) await handle.done;
           return send(response, 200, { product: await productWithCurrentNotice(product) });
         }
         if (action === 'references' && request.method === 'GET') return send(response, 200, { images: await productWorkflow.references(product) });
@@ -756,7 +985,7 @@ export function createApp(options = {}) {
           if (operation || productWrites.has(id) || productHandle(id)) return send(response, 409, { error: 'Chờ hoặc dừng tác vụ hiện tại trước khi tạo lại ảnh.' });
           operation = 'product'; botBusyId = product.botId;
           productWrites.add(id);
-          try { const input = await readJSON(request); const result = await productWorkflow.retry(id, Number(imageIndex), input?.prompt, await productImageSession()); followProduct(); return send(response, 202, { product: publicProduct(result) }); }
+          try { const input = await readJSON(request); const result = await productWorkflow.retry(id, Number(imageIndex), input?.prompt, await productImageSession(Boolean(product.settings))); followProduct(); return send(response, 202, { product: publicProduct(result) }); }
           catch (error) { botBusyId = null; finishOperation(); throw error; }
           finally { productWrites.delete(id); }
         }
@@ -824,13 +1053,12 @@ export function createApp(options = {}) {
       }
       const projectMatch = /^\/api\/projects\/([^/]+)$/.exec(route);
       if (projectMatch && request.method === 'DELETE') {
-        if (operation) return send(response, 409, { error: 'Hãy chờ tác vụ hiện tại hoàn tất hoặc dừng tạo ảnh trước khi xóa dự án.' });
-        operation = 'deleting-project';
-        try {
-          await requireStandaloneProject(projects, 'images', projectMatch[1]);
-          const deleted = await projects.remove(projectMatch[1]);
+        const id = projectMatch[1];
+        return await withProjectFiles(response, [['images', id]], async () => {
+          await requireStandaloneProject(projects, 'images', id);
+          const deleted = await projects.remove(id);
           return send(response, 200, { deleted: deleted.id });
-        } finally { finishOperation(); }
+        }, true);
       }
       if (request.method === 'POST' && route === '/api/session') {
         if (operation) return send(response, 409, { error: 'Chờ tác vụ hiện tại hoàn tất trước khi đổi phiên.' });
@@ -839,8 +1067,23 @@ export function createApp(options = {}) {
           const input = await readJSON(request), session = parseSession(input?.session);
           if (input.name !== undefined && (typeof input.name !== 'string' || input.name.length > 80)) throw new Error('Tên tài khoản tối đa 80 ký tự.');
           if (input.name?.trim()) session.name = input.name.trim();
+          const previous = await store.read();
+          session.imageModel = previous?.imageModel ?? MODELS[0];
           await store.save(session);
-          return send(response, 200, publicSession(session));
+          return send(response, 200, publicImageSession(session));
+        } finally { finishOperation(); }
+      }
+      if (request.method === 'PUT' && route === '/api/session/model') {
+        if (operation) return send(response, 409, { error: 'Chờ tác vụ tạo ảnh hiện tại hoàn tất trước khi đổi model.' });
+        operation = 'session';
+        try {
+          const { model } = await readJSON(request) ?? {};
+          if (!MODELS.includes(model)) throw new Error('Chọn model tạo ảnh hợp lệ.');
+          const session = await store.read();
+          if (!session) throw new Error('Hãy thêm tài khoản ChatGPT trước khi chọn model.');
+          const updated = { ...session, imageModel: model };
+          await store.save(updated);
+          return send(response, 200, publicImageSession(updated));
         } finally { finishOperation(); }
       }
       if (request.method === 'DELETE' && route === '/api/session') {
@@ -859,7 +1102,7 @@ export function createApp(options = {}) {
             const profile = await verifySession(transport);
             const verified = { ...session, ...profile, verifiedAt: new Date().toISOString() };
             await store.save(verified);
-            return { ...publicSession(verified), remaining: profile.remaining };
+            return { ...publicImageSession(verified), remaining: profile.remaining };
           });
           return send(response, 200, result);
         } finally { clearTimeout(timeout); controllers.delete(controller); finishOperation(); }
@@ -867,14 +1110,23 @@ export function createApp(options = {}) {
       if (request.method === 'POST' && route === '/api/jobs') {
         if (operation) return send(response, 409, { error: 'Đang có tác vụ. Hãy đợi hoặc hủy tác vụ hiện tại.' });
         operation = 'starting';
+        let releaseProject;
         try {
           const requestInput = await readJSON(request, 32 * 1024 * 1024);
-          const project = await projects.get(requestInput?.projectId ?? 'default');
+          const projectId = requestInput?.projectId ?? 'default';
+          releaseProject = holdProjects([['images', projectId]]);
+          if (!releaseProject) {
+            finishOperation();
+            return send(response, 409, { error: 'Dự án này đang được xóa hoặc ứng dụng đang khởi động lại.' });
+          }
+          const project = await projects.get(projectId);
+          const product = project.productId ? await productWorkflow.get(project.productId) : null;
+          const session = await productImageSession(Boolean(product?.settings));
+          const model = session.imageCatalog ? session.imageModel : requestInput?.model ?? session.imageModel;
           let inputs;
-          if (project.productId) {
-            const product = await productWorkflow.get(project.productId);
+          if (product) {
             const prompts = validatePrompts(requestInput.prompts);
-            const { sceneIndices, referenceMode, ratio, model } = requestInput;
+            const { sceneIndices, referenceMode, ratio } = requestInput;
             if (referenceMode !== 'by-scene' || !Array.isArray(sceneIndices) || sceneIndices.length !== prompts.length) {
               throw new Error('Thiếu thông tin cảnh KOL. Hãy tải lại trang rồi thử lại.');
             }
@@ -890,31 +1142,29 @@ export function createApp(options = {}) {
               const index = sceneIndices[position], saved = savedScenes.get(index);
               return { index, prompt, referenceIds: prompt === saved?.prompt ? saved.referenceIds : undefined };
             });
-            inputs = await productWorkflow.prepareImageInputs(product, scenes, { ratio, model });
+            inputs = await productWorkflow.prepareImageInputs(product, scenes, { ratio, model, catalog: session.imageCatalog });
           } else {
-            inputs = validateBatchInput(requestInput);
+            inputs = validateBatchInput({ ...requestInput, model });
           }
-          const session = await store.read();
-          if (!session) throw new Error('Hãy nhập Session JSON trước.');
-          if (session.expiresAt !== undefined && session.expiresAt <= Date.now()) throw new Error('Phiên đã hết hạn. Hãy nhập phiên mới.');
           const controller = new AbortController();
           controllers.add(controller);
-          const job = { id: randomUUID(), projectId: project.id, status: 'running', stage: 'Đang kết nối ChatGPT', createdAt: new Date().toISOString(),
+          const job = { id: randomUUID(), projectId: project.id, status: 'running', stage: session.generate ? 'Đang kết nối Google Flow' : 'Đang kết nối ChatGPT', createdAt: new Date().toISOString(),
             total: inputs.length, completed: 0,
             items: inputs.map(input => ({ id: randomUUID(), prompt: input.prompt, referenceCount: input.references.length, status: 'pending' })),
           };
-          const handle = { job, controller, done: null };
+          const handle = { job, controller, done: null, productId: project.productId };
           active = handle; jobs.set(job.id, job); operation = 'generating';
           if (jobs.size > 50) jobs.delete(jobs.keys().next().value);
           handle.done = Promise.resolve().then(async () => {
             try {
               await runImageBatch({ inputs, job, project, session, connect, signal: controller.signal });
             } finally {
+              releaseProject();
               controllers.delete(controller); active = null; finishOperation();
             }
           });
           return send(response, 202, { job });
-        } catch (error) { finishOperation(); throw error; }
+        } catch (error) { releaseProject?.(); finishOperation(); throw error; }
       }
       const match = /^\/api\/jobs\/([0-9a-f-]{36})$/.exec(route);
       if (match && request.method === 'GET') {
@@ -939,11 +1189,15 @@ export function createApp(options = {}) {
       if (['GET', 'DELETE'].includes(request.method) && route.startsWith('/images/')) {
         const filename = route.slice('/images/'.length);
         if (!imageName.test(filename)) return send(response, 400, { error: 'Tên file không hợp lệ.' });
-        const project = await projects.get(url.searchParams.get('projectId') ?? 'default');
+        const projectId = url.searchParams.get('projectId') ?? 'default';
         if (request.method === 'DELETE') {
-          await unlink(path.join(project.directory, filename)).catch(error => { if (error.code !== 'ENOENT') throw error; });
-          return send(response, 200, { deleted: filename });
+          return await withProjectFiles(response, [['images', projectId]], async () => {
+            const project = await projects.get(projectId);
+            await unlink(path.join(project.directory, filename)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+            return send(response, 200, { deleted: filename });
+          });
         }
+        const project = await projects.get(projectId);
         const bytes = await readFile(path.join(project.directory, filename));
         response.writeHead(200, { 'Content-Type': mime[path.extname(filename)] });
         return response.end(bytes);
@@ -959,16 +1213,18 @@ export function createApp(options = {}) {
     server,
     async close() {
       closing = true;
+      wifi.close();
+      clearTimeout(imageRetryTimer);
       const closingQueue = salesVideoQueue.close();
       for (const controller of controllers) controller.abort();
-      const videoPreparations = [...productWorkflow.videoPreparations.values()];
-      for (const handle of videoPreparations) handle.controller.abort();
+      const prompt = productWorkflow.promptActive;
+      prompt?.controller.abort();
       await active?.done;
       await botActive?.done;
       await flowActive?.done;
       await productWorkflow.active?.done;
       await closingQueue;
-      await Promise.allSettled(videoPreparations.map(handle => handle.done));
+      await Promise.allSettled([imageDispatch, prompt?.done]);
       await flowBrowser.closeAll();
       await new Promise((resolve, reject) => {
         server.close(error => error ? reject(error) : resolve());

@@ -5,8 +5,20 @@ const statusNames = { unchecked: 'Chưa kiểm tra', signed_out: 'Chưa đăng n
 export function initFlowAccounts({ api, readFileData, onVideoComplete }) {
   const studio = initFlowStudio({ api, readFileData, onComplete: refresh, onVideoComplete });
   let timer;
-  let accounts = [], creating = false, cleaning = false; const busy = new Set(); let deleting = null;
+  let accounts = [], saving = false, cleaning = false; const busy = new Set(); let editing = null, deleting = null;
   let currentFilter = 'all', searchQuery = '';
+
+  function openAccountForm(account = null) {
+    editing = account;
+    $('flow-create-title').textContent = account ? 'Sửa tên tài khoản Google Flow' : 'Thêm tài khoản Google Flow';
+    $('flow-create-submit').textContent = account ? 'Lưu tên' : 'Thêm tài khoản';
+    $('flow-create-hint').hidden = Boolean(account);
+    const field = $('flow-account-name');
+    field.value = account?.name ?? '';
+    $('flow-create-error').textContent = '';
+    $('flow-create-dialog').showModal();
+    if (account) field.select();
+  }
 
   function message(text = '', error = false) {
     const el = $('flow-status');
@@ -210,11 +222,23 @@ export function initFlowAccounts({ api, readFileData, onVideoComplete }) {
             colActions.append(closeBtn);
           }
 
+          const editBtn = document.createElement('button');
+          editBtn.type = 'button';
+          editBtn.className = 'icon-button';
+          editBtn.dataset.flowAction = 'edit';
+          editBtn.title = 'Sửa tên tài khoản';
+          editBtn.setAttribute('aria-label', editBtn.title);
+          editBtn.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg>';
+          editBtn.disabled = cleaning || busy.has(account.id) || account.busy;
+          editBtn.addEventListener('click', () => openAccountForm(account));
+
           const deleteBtn = document.createElement('button');
           deleteBtn.type = 'button';
-          deleteBtn.className = 'text-link text-button btn-delete';
+          deleteBtn.className = 'icon-button btn-delete';
           deleteBtn.dataset.flowAction = 'delete';
-          deleteBtn.textContent = 'Xóa';
+          deleteBtn.title = 'Xóa tài khoản';
+          deleteBtn.setAttribute('aria-label', deleteBtn.title);
+          deleteBtn.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg>';
           deleteBtn.disabled = cleaning || busy.has(account.id) || account.busy;
           deleteBtn.addEventListener('click', () => {
             deleting = account.id;
@@ -222,7 +246,7 @@ export function initFlowAccounts({ api, readFileData, onVideoComplete }) {
             $('flow-delete-error').textContent = '';
             $('flow-delete-dialog').showModal();
           });
-          colActions.append(deleteBtn);
+          colActions.append(editBtn, deleteBtn);
 
           row.append(colCheck, colInfo, colStatus, colCredit, colActions);
           return row;
@@ -249,31 +273,40 @@ export function initFlowAccounts({ api, readFileData, onVideoComplete }) {
         }
       }
 
-        $('flow-add')?.addEventListener('click', () => {
-          $('flow-account-name').value = '';
-          $('flow-create-error').textContent = '';
-          $('flow-create-dialog').showModal();
-        });
+        $('flow-add')?.addEventListener('click', () => openAccountForm());
 
           $('flow-create-form')?.addEventListener('submit', async event => {
             event.preventDefault();
-            if (creating) return;
-            creating = true;
-            $('flow-create-submit').disabled = true;
-            try {
-              apply(await api('/api/flow/accounts', { method: 'POST', body: JSON.stringify({ name: $('flow-account-name').value }) }));
+            if (saving) return;
+            const name = $('flow-account-name').value.trim();
+            if (!name) {
+              $('flow-create-error').textContent = 'Nhập tên tài khoản Google Flow.';
+              return;
+            }
+            if (editing && name === editing.name) {
               $('flow-create-dialog').close();
-              message('Đã thêm hồ sơ. Bấm Đăng nhập / Mở Flow để kết nối tài khoản Google này.');
+              return;
+            }
+            const id = editing?.id;
+            saving = true;
+            $('flow-create-submit').disabled = true;
+            $('flow-create-error').textContent = '';
+            try {
+              apply(await api(id ? `/api/flow/accounts/${id}` : '/api/flow/accounts', {
+                method: id ? 'PATCH' : 'POST', body: JSON.stringify({ name })
+              }));
+              $('flow-create-dialog').close();
+              message(id ? 'Đã lưu tên tài khoản Google Flow.' : 'Đã thêm hồ sơ. Bấm Đăng nhập / Mở Flow để kết nối tài khoản Google này.');
             } catch (error) {
               $('flow-create-error').textContent = error.message;
             } finally {
-              creating = false;
+              saving = false;
               $('flow-create-submit').disabled = false;
             }
           });
 
-          $('flow-create-close')?.addEventListener('click', () => { if (!creating) $('flow-create-dialog').close(); });
-          $('flow-create-dialog')?.addEventListener('cancel', event => { if (creating) event.preventDefault(); });
+          $('flow-create-close')?.addEventListener('click', () => { if (!saving) $('flow-create-dialog').close(); });
+          $('flow-create-dialog')?.addEventListener('cancel', event => { if (saving) event.preventDefault(); });
           $('flow-delete-cancel')?.addEventListener('click', () => { if (!busy.has(deleting)) $('flow-delete-dialog').close(); });
           $('flow-delete-dialog')?.addEventListener('cancel', event => { if (busy.has(deleting)) event.preventDefault(); });
 
@@ -299,7 +332,7 @@ export function initFlowAccounts({ api, readFileData, onVideoComplete }) {
           $('flow-refresh')?.addEventListener('click', () => refresh());
 
           $('flow-cleanup')?.addEventListener('click', async () => {
-            if (cleaning || creating || busy.size || checkingAll) return;
+            if (cleaning || saving || busy.size || checkingAll) return;
             cleaning = true;
             const button = $('flow-cleanup');
             button.textContent = 'Đang dọn dẹp…';
@@ -415,6 +448,7 @@ export function initFlowAccounts({ api, readFileData, onVideoComplete }) {
               await studio.showSales(product, options);
             },
             updateSalesSettings: studio.updateSalesSettings,
+            setProjectActivity: studio.setProjectActivity,
             leaveSales() {
               studio.leaveSales();
             },

@@ -7,16 +7,40 @@ import { imageExtension, validateImageInput } from './protocol.js';
 import { validatePrompts } from '../public/compose.js';
 import { runImageBatch } from './image-jobs.js';
 import { defaultSalesChannel, salesChannels } from '../public/sales-channels.js';
-import { bindImagePrompt, completeSalesVideoScript, kolBackgroundGuidance, kolOutfitGuidance, parseSalesVideos, priceVoice, refreshSavedSalesVideoPrompts, salesPayload, validateSalesKolImageId, validateSalesVideoPrompt, videoReferences, withKolAppearance, withKolBackground, withProductScale } from './tiktok-sales.js';
+import { bindImagePrompt, completeSalesVideoScript, kolBackgroundGuidance, kolOutfitGuidance, priceVoice, readSalesVideoItems, refreshSalesVideoShots, refreshSavedSalesVideoPrompts, salesPayload, validateSalesKolImageId, validateSalesVideoPrompt, videoReferences, withKolAppearance, withKolBackground, withProductScale, withSalesVideoScale, withSalesVideoTimecodes } from './tiktok-sales.js';
 import { validateFlowInput } from './flow-media.js';
 import { FlowGeneration } from './flow-generation.js';
+import { readVisualFilter, visualFilterPayload } from './sales-visual-filter.js';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 function checkId(id) { if (typeof id !== 'string' || !uuid.test(id)) throw new Error('Mã bộ sản phẩm không hợp lệ.'); return id; }
 const timestamp = () => new Date().toISOString();
-export const runningProduct = product => ['queuedPreparation', 'writing', 'generating', 'writingVideos', 'queuedVideos', 'generatingVideos'].includes(product.status);
+export const queuedSalesPreparation = product => ['queuedPreparation', 'queuedImages', 'queuedVideoPrompts'].includes(product.status);
+export const runningProduct = product => queuedSalesPreparation(product) || ['writing', 'generating', 'writingVideos', 'queuedVideos', 'generatingVideos'].includes(product.status);
 export const needsSalesImages = product => product.completed < 7 || product.items.some(item => item.revision);
-const imageReviewStage = 'Đã lưu đủ 7 ảnh. Xem và chỉnh ảnh, hoặc bấm Tiếp tục để tạo video.';
+export const needsSalesImagePrompts = product => !product.items.length || product.items.some(item => item.revision && !item.revision.rewritten);
+const imageReviewStage = 'Đã lưu đủ 7 ảnh. Xem và chỉnh ảnh, sau đó bấm Tiếp theo để viết 3 prompt video.';
+
+function selectedSalesVideos(product, index) {
+  return index === undefined ? product.videos.filter(video => video.status !== 'success') : [product.videos[index]].filter(Boolean);
+}
+
+function retryVideoIndex(product, index) {
+  return index ?? (product.videos.every(video => video.status === 'success') ? product.videoQueue?.index : undefined);
+}
+
+function videoReferenceFiles(product, video) {
+  return video.references.map(index => product.items[index - 1]?.filename);
+}
+
+function changedVideoReferences(product, video) {
+  return videoReferenceFiles(product, video).flatMap((file, index) => file === video.referenceFiles?.[index] ? [] : [index + 1]);
+}
+
+export function needsSalesVideoScript(product, index) {
+  return !product.videos.length || selectedSalesVideos(product, retryVideoIndex(product, index))
+    .some(video => changedVideoReferences(product, video).length);
+}
 
 export function parseProductPrice(value) {
   let text = String(value ?? '').trim().replace(/(?:vnd|đ|₫)$/iu, '').trim(), price;
@@ -38,7 +62,7 @@ function nameFromDescription(description) {
 
 function productBackground(value) {
   if (value === undefined) return 'default';
-  if (!['default', 'factory'].includes(value)) throw new Error('Chọn nền hiện tại hoặc kho xưởng sản xuất cho KOL.');
+  if (!['default', 'product', 'factory'].includes(value)) throw new Error('Chọn nền livestream, nền theo sản phẩm hoặc kho xưởng sản xuất cho KOL.');
   return value;
 }
 
@@ -65,7 +89,7 @@ export function validateProductInput(value) {
   const tet = typeof value.tet === 'boolean' ? value.tet : /(?:^|\s)Tết[.!]?\s*$/iu.test(value.description);
   const input = { requestId: value.requestId, botId: value.botId, name: name.trim(), description, price: parseProductPrice(value.price), tet, images: value.images };
   if (value.channelId !== undefined) input.channelId = productChannel(value.channelId);
-  if (background === 'factory') input.background = background;
+  if (background !== 'default') input.background = background;
   return value.settings === undefined ? input : { ...input, settings: value.settings, templateIndex: value.templateIndex, kolImageId: validateSalesKolImageId(value.kolImageId) };
 }
 
@@ -83,8 +107,14 @@ export function parseProductPlan(text, references, referenceLock = '', templates
   validatePrompts(imagePrompts.map(item => item.prompt));
   const videoTemplates = templates ?? data.videoTemplates;
   if (!Array.isArray(videoTemplates) || videoTemplates.length !== 15 || videoTemplates.some((item, index) => item?.index !== index + 1 || typeof item.name !== 'string' || !item.name.trim() || item.name.length > 250)) throw new Error('Kịch bản thiếu danh sách 15 tên mẫu video theo hướng dẫn hiện tại.');
-  const productScale = typeof data.productScale === 'string' ? data.productScale.replace(/\s+/gu, ' ').trim() : '';
-  return { imagePrompts, videoTemplates: videoTemplates.map(({ index, name }) => ({ index, name: name.trim() })), productScale };
+  return { imagePrompts, videoTemplates: videoTemplates.map(({ index, name }) => ({ index, name: name.trim() })) };
+}
+
+function checkVisualReferences(product, ids, scene) {
+  if (ids.length !== scene.references.length ||
+      ids.some((id, index) => id !== product.references[scene.references[index] - 1].id)) {
+    throw new Error(`Cảnh ${scene.index} chưa dùng đúng ảnh nguồn đã chọn cho biến thể. Hãy bấm Tiếp tục để viết lại.`);
+  }
 }
 
 const automationInstructions = `LUỒNG TỰ ĐỘNG — LƯỢT 1, CHỈ SOẠN KỊCH BẢN ẢNH.
@@ -98,7 +128,8 @@ export class ProductWorkflow {
     this.root = path.join(directory, '.data', 'products');
     Object.assign(this, { bots, projects, botReply, connect, flowMedia, flowAccounts, flowBrowser, enqueueVideos });
     this.active = null;
-    this.videoPreparations = new Map();
+    this.promptActive = null;
+    this.pendingPrompt = Promise.resolve();
   }
   folder(id) { return path.join(this.root, checkId(id)); }
   async get(id) {
@@ -218,7 +249,7 @@ export class ProductWorkflow {
   }
   async recover(products) {
     for (const product of products) {
-      if (!runningProduct(product) || ['queuedPreparation', 'queuedVideos'].includes(product.status)) continue;
+      if (!runningProduct(product) || queuedSalesPreparation(product) || product.status === 'queuedVideos') continue;
       product.status = 'interrupted'; product.stage = 'Tác vụ bị gián đoạn khi máy chủ khởi động lại.';
       product.error = 'Ảnh và video đã lưu vẫn có trong bộ. Hãy kiểm tra kết quả của mục bị gián đoạn trước khi tiếp tục.';
       for (const item of product.items) {
@@ -247,19 +278,17 @@ export class ProductWorkflow {
       if (product.turnId) await this.bots.finishTurn(product.botId, product.turnId, { status: product.script ? 'success' : 'error', ...(product.script ? {} : { error: product.error }) }).catch(() => {});
     }
   }
-  launch(product, run, { videoPreparation = false } = {}) {
+  launch(product, run, { promptPreparation = false } = {}) {
     const controller = new AbortController(), handle = { product, controller, done: null };
-    if (videoPreparation) this.videoPreparations.set(product.id, handle);
-    else this.active = handle;
+    const slot = promptPreparation ? 'promptActive' : 'active';
+    this[slot] = handle;
     handle.done = Promise.resolve().then(() => run(controller.signal)).catch(async error => {
       product.status = controller.signal.aborted ? 'cancelled' : 'error';
       product.error = String(error.message ?? 'Chưa hoàn tất bộ sản phẩm.').slice(0, 700); product.stage = 'Đã dừng quy trình.';
       await this.save(product);
     }).finally(() => {
-      if (videoPreparation) this.videoPreparations.delete(product.id);
-      else if (this.active === handle) this.active = null;
+      if (this[slot] === handle) this[slot] = null;
     });
-    if (videoPreparation) handle.done.catch(error => console.error('Không lưu được trạng thái chuẩn bị video:', error.message));
     return product;
   }
   async create(input, sessions) {
@@ -316,7 +345,7 @@ export class ProductWorkflow {
       channelId: productChannel(input.channelId ?? existing?.channelId),
       createdAt: existing?.createdAt ?? timestamp(), settings, template: templates[input.templateIndex - 1], priceVoice: voice,
       source: { instructions, master, templateFile }, referenceLock, videoTemplates: templates.map(({ index, name }) => ({ index, name })),
-      preparationOrder, kolImageId: kolImage?.id ?? null, status: 'queuedPreparation', stage: 'Đã gửi. Đang chờ lượt viết prompt và tạo ảnh.',
+      preparationOrder, kolImageId: kolImage?.id ?? null, status: 'queuedPreparation', stage: 'Đang chờ lượt viết prompt ảnh.',
       references: images.map(image => image.file), items: [], videos: [], total: 7, completed: 0
     };
     if (kol) product.kolReference = kol.file;
@@ -325,35 +354,60 @@ export class ProductWorkflow {
     return product;
   }
 
-  startSales(product, getSessions) {
-    delete product.preparationOrder;
-    delete product.pauseAfterImages;
-    product.status = 'writing'; product.stage = 'Đang chuẩn bị lượt tạo ảnh…';
+  startSalesImagePrompts(product, getSession) {
+    product.status = 'writing'; product.stage = 'Đang chuẩn bị viết prompt ảnh…';
     return this.launch(product, async signal => {
-      const sessions = await getSessions();
+      const session = await getSession();
+      await this.writeSalesImagePrompts(product, session, signal);
       signal.throwIfAborted();
-      await this.runSales(product, sessions, signal);
-    });
+      product.status = 'queuedImages'; product.stage = 'Đã viết prompt ảnh. Đang chờ lượt tạo ảnh.';
+      await this.save(product);
+      signal.throwIfAborted();
+    }, { promptPreparation: true });
   }
 
-  async askSales(product, session, stage, signal, revisions) {
-    let references;
-    if (stage === 'video') {
-      const { directory } = await this.projects.get(product.projectId);
-      references = await Promise.all(product.items.map(({ index }) => this.readGeneratedImage(product, directory, index)));
-    } else {
-      references = await this.references(product);
-    }
+  askSales(product, session, stage, signal, revisions, reportProgress = true, onlyIndex) {
+    const result = this.pendingPrompt.then(() => this.writeSalesPrompt(product, session, stage, signal, revisions, reportProgress, onlyIndex));
+    this.pendingPrompt = result.catch(() => {});
+    return result;
+  }
+
+  async writeSalesPrompt(product, session, stage, signal, revisions, reportProgress, onlyIndex) {
     signal.throwIfAborted();
-    const payload = salesPayload(product, references, stage, revisions);
+    const video = stage === 'video';
+    if (reportProgress) {
+      product.stage = video ? 'Đang phân tích ảnh tham chiếu trước khi viết prompt video…'
+        : 'Đang phân tích biến thể và kích thước từ ảnh nguồn…';
+      await this.save(product);
+    }
     try {
       const ask = async input => {
-        const result = await this.botReply(session.token, input, signal, () => {}, undefined, session.accountId);
+        signal.throwIfAborted();
+        const payload = session.codexModel ? { ...input, model: session.codexModel } : input;
+        const result = await this.botReply(session.token, payload, signal, () => {}, undefined, session.accountId);
         signal.throwIfAborted();
         return result.text;
       };
-      const text = await ask(payload);
-      return stage === 'video' ? await completeSalesVideoScript(text, product, ask) : text;
+      const originals = await this.references(product);
+      let generated;
+      if (video) {
+        const { directory } = await this.projects.get(product.projectId);
+        generated = await Promise.all(product.items.map(({ index }) => this.readGeneratedImage(product, directory, index)));
+      }
+      const indices = revisions ? revisions.map(({ index }) => index) : [1, 2, 3, 4, 5, 6, 7];
+      const filterRevisions = revisions?.map(({ index, request }) => ({
+        index, request,
+        references: product.items[index - 1].referenceIds?.map(id => product.references.findIndex(source => source.id === id) + 1)
+      }));
+      const profile = readVisualFilter(await ask(visualFilterPayload(product, originals, generated, filterRevisions)), product, indices, video);
+      if (reportProgress) {
+        const videoLabel = onlyIndex === undefined ? '3 prompt video theo mẫu' : `prompt Video ${onlyIndex}`;
+        product.stage = video ? `Đang viết ${videoLabel}…`
+          : revisions ? `Đang viết lại prompt cho ${revisions.length} ảnh…` : 'Đang viết 7 prompt ảnh…';
+        await this.save(product);
+      }
+      const text = await ask(salesPayload(product, generated ?? originals, stage, revisions, profile, onlyIndex));
+      return video ? await completeSalesVideoScript(text, product, ask, profile, onlyIndex) : { text, profile };
     } catch (error) {
       if (String(error.message).includes(session.token)) throw new Error('Không kết nối được dịch vụ viết kịch bản.');
       throw error;
@@ -374,10 +428,9 @@ export class ProductWorkflow {
   }
 
   async rewriteSalesImages(product, session, signal, selected) {
-    product.status = 'writing'; product.stage = `Đang viết lại prompt cho ${selected.length} ảnh…`;
-    await this.save(product);
+    product.status = 'writing';
     const requests = selected.map(item => ({ index: item.index, prompt: item.prompt, request: item.revision.request }));
-    const text = await this.askSales(product, session, 'image', signal, requests);
+    const { text, profile } = await this.askSales(product, session, 'image', signal, requests);
     let revised;
     try { revised = JSON.parse(text.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```\s*$/iu, '$1')).imagePrompts; }
     catch { throw new Error('Kết quả viết lại prompt ảnh chưa đúng định dạng.'); }
@@ -385,11 +438,14 @@ export class ProductWorkflow {
       throw new Error('Kết quả viết lại cần khớp đúng các ảnh đã chọn.');
     }
     const prompts = validatePrompts(revised.map(item => item.prompt));
-    const locked = validatePrompts(prompts.map(prompt => withProductScale(prompt, product.productScale)));
+    const locked = validatePrompts(prompts.map((prompt, index) => withProductScale(prompt, profile.scenes[index].scale)));
     const bindings = locked.map((prompt, index) => bindImagePrompt(prompt, product.references, `Cảnh ${selected[index].index}`, product.referenceLock));
+    for (const [index, binding] of bindings.entries()) checkVisualReferences(product, binding.referenceIds, profile.scenes[index]);
     for (const [index, item] of selected.entries()) {
       if (item.filename && !item.previousFilenames?.includes(item.filename)) (item.previousFilenames ??= []).push(item.filename);
       item.prompt = locked[index];
+      item.visualScale = profile.scenes[index].scale;
+      item.visualPlan = profile.scenes[index];
       item.referenceIds = bindings[index].referenceIds;
       item.referenceCount = item.referenceIds.length + Number(item.index === 1 && Boolean(product.kolReference));
       item.revision.rewritten = true;
@@ -397,35 +453,45 @@ export class ProductWorkflow {
     }
     product.completed = product.items.filter(item => item.status === 'success').length;
     if (!product.videos.length) delete product.rawVideoScript;
-    for (const item of product.videos) {
-      if (selected.some(scene => item.references.includes(scene.index))) {
-        item.status = 'pending'; delete item.media; delete item.error;
-      }
-    }
     await this.save(product);
   }
 
-  async runSales(product, sessions, signal) {
+  async writeSalesImagePrompts(product, session, signal) {
     delete product.error;
     if (!product.items.length) {
-      product.status = 'writing'; product.stage = 'Đang viết 7 prompt ảnh…'; await this.save(product);
-      product.rawScript = await this.askSales(product, sessions.codex, 'image', signal);
-      const plan = parseProductPlan(product.rawScript, product.references, product.referenceLock, product.videoTemplates);
-      if (!plan.productScale || plan.productScale.length > 500) throw new Error('Kịch bản ảnh thiếu kết luận hợp lệ về kích thước sản phẩm.');
-      const prompts = validatePrompts(plan.imagePrompts.map(item => withProductScale(
-        item.index === 1 ? withKolBackground(item.prompt, product) : item.prompt, plan.productScale
+      product.status = 'writing';
+      const { text, profile } = await this.askSales(product, session, 'image', signal);
+      product.rawScript = text;
+      const plan = parseProductPlan(text, product.references, product.referenceLock, product.videoTemplates);
+      for (const [index, item] of plan.imagePrompts.entries()) checkVisualReferences(product, item.referenceIds, profile.scenes[index]);
+      const prompts = validatePrompts(plan.imagePrompts.map((item, index) => withProductScale(
+        item.index === 1 ? withKolBackground(item.prompt, product) : item.prompt, profile.scenes[index].scale
       )));
-      product.productScale = plan.productScale;
-      product.items = plan.imagePrompts.map((item, index) => ({ ...item, prompt: prompts[index], id: randomUUID(), referenceCount: item.referenceIds.length + Number(item.index === 1 && Boolean(product.kolReference)), status: 'pending' }));
+      product.items = plan.imagePrompts.map((item, index) => ({
+        ...item, prompt: prompts[index], visualScale: profile.scenes[index].scale, visualPlan: profile.scenes[index], id: randomUUID(),
+        referenceCount: item.referenceIds.length + Number(item.index === 1 && Boolean(product.kolReference)), status: 'pending'
+      }));
       await this.save(product);
     }
     const revisions = product.items.filter(item => item.revision && !item.revision.rewritten);
-    if (revisions.length) await this.rewriteSalesImages(product, sessions.codex, signal, revisions);
+    if (revisions.length) await this.rewriteSalesImages(product, session, signal, revisions);
+  }
+
+  startSalesImages(product, getSession) {
+    delete product.preparationOrder;
+    delete product.pauseAfterImages;
+    product.status = 'generating'; product.stage = 'Đang chuẩn bị lượt tạo ảnh…';
+    return this.launch(product, async signal => {
+      await this.generateSalesImages(product, getSession(), signal);
+    });
+  }
+
+  async generateSalesImages(product, session, signal) {
     if (product.completed < 7) {
       for (const item of product.items) if (item.status !== 'success') {
         item.status = 'pending'; item.id = randomUUID(); delete item.error;
       }
-      await this.generate(product, sessions.image, signal);
+      await this.generate(product, session, signal);
       return;
     }
     signal.throwIfAborted();
@@ -433,55 +499,114 @@ export class ProductWorkflow {
     await this.save(product);
   }
 
-  startVideoPreparation(product, session, onlyIndex) {
+  startSalesVideoPrompts(product, getSession) {
+    const preparation = product.videoPreparation;
+    delete product.videoPreparation;
+    delete product.preparationOrder;
     product.status = 'writingVideos';
-    product.stage = product.videos.length ? 'Đang chuẩn bị lượt tạo video…' : 'Đang viết 3 prompt video theo mẫu…';
+    product.stage = 'Đang chuẩn bị viết prompt video…';
     return this.launch(product, async signal => {
+      const { index, rewrite } = preparation;
       await this.save(product);
-      await this.prepareVideos(product, session, signal, onlyIndex);
-    }, { videoPreparation: true });
+      const session = await getSession();
+      if (rewrite) await this.rewriteSalesVideoPrompts(product, session, signal, index);
+      else await this.prepareVideos(product, session, signal, index);
+    }, { promptPreparation: true });
   }
 
   async prepareVideos(product, session, signal, onlyIndex) {
     signal.throwIfAborted();
     if (!product.videos.length) {
-      let prompts;
-      if (product.rawVideoScript) {
-        try { prompts = parseSalesVideos(product.rawVideoScript, product, { allowLegacy: true }); } catch {}
+      const { text, prompts } = await this.askSales(product, session, 'video', signal);
+      product.rawVideoScript = text;
+      product.videos = prompts.map((prompt, index) => {
+        const video = { index: index + 1, prompt, references: videoReferences[index], status: 'pending' };
+        return { ...video, referenceFiles: videoReferenceFiles(product, video) };
+      });
+    } else {
+      const stale = selectedSalesVideos(product, onlyIndex).map(video => ({ video, changed: changedVideoReferences(product, video) }))
+        .filter(({ changed }) => changed.length);
+      if (stale.length) {
+        const { prompts } = await this.askSales(product, session, 'video', signal);
+        for (const { video, changed } of stale) {
+          video.prompt = withSalesVideoScale(refreshSalesVideoShots(video.prompt, prompts[video.index - 1], changed), product, video.references);
+          video.referenceFiles = videoReferenceFiles(product, video);
+        }
       }
-      if (!prompts) {
-        const output = await this.askSales(product, session, 'video', signal);
-        prompts = output.prompts;
-        product.rawVideoScript = output.text;
-        await this.save(product);
-      }
-      product.videos = prompts.map((prompt, index) => ({ index: index + 1, prompt, references: videoReferences[index], status: 'pending' }));
     }
     signal.throwIfAborted();
     product.flowProjectId ??= (await this.flowMedia.projects.create(product.name, product.id)).id;
     await this.enqueueVideos(product, signal, onlyIndex);
   }
 
-  rewriteSalesVideoPrompts(product, session) {
-    if (!product.settings || runningProduct(product) || product.completed !== 7 || product.videos.length !== 3 || product.items.some(item => item.revision)) {
+  async refreshSalesFlowInput(product, items, cardIndices, getScriptSession, signal) {
+    const { directory } = await this.projects.get(product.projectId);
+    const originals = new Map();
+    const stale = [];
+    for (const [position, index] of cardIndices.entries()) {
+      if (index === undefined) continue;
+      const item = items[position], video = product.videos[index];
+      if (!Number.isInteger(index) || !video || item.mode !== 'reference' || item.references.length !== video.references.length) {
+        throw new Error('Ảnh tham chiếu KOL Review đã thay đổi. Hãy tải lại dự án trước khi tạo video.');
+      }
+      for (const [refPosition, source] of video.references.entries()) {
+        if (!originals.has(source)) originals.set(source, await this.readGeneratedImage(product, directory, source));
+        if (originals.get(source) !== item.references[refPosition]) {
+          throw new Error('Ảnh tham chiếu KOL Review đã thay đổi. Hãy tải lại dự án trước khi tạo video.');
+        }
+      }
+      item.salesVideoIndex = video.index;
+      item.salesReferenceFiles = videoReferenceFiles(product, video);
+      item.prompt = withSalesVideoScale(item.prompt, product, video.references);
+      const changed = changedVideoReferences(product, video);
+      if (changed.length) stale.push({ item, video, changed });
+    }
+    if (!stale.length) return;
+    const { prompts } = await this.askSales(product, await getScriptSession(), 'video', signal, undefined, false);
+    for (const { item, video, changed } of stale) {
+      item.prompt = withSalesVideoTimecodes(refreshSalesVideoShots(item.prompt, prompts[video.index - 1], changed), item.duration);
+    }
+    signal.throwIfAborted();
+  }
+
+  salesVideoRewriteTargets(product, onlyIndex) {
+    if (!product.settings || needsSalesImages(product) || product.videos.length !== 3) {
       throw new Error('Cần đủ 7 ảnh đã duyệt và 3 prompt hiện có để viết lại.');
     }
-    product.status = 'writingVideos'; product.stage = 'Đang viết lại 3 prompt video…'; delete product.error;
-    return this.launch(product, async signal => {
-      await this.save(product);
-      const { text, prompts } = await this.askSales(product, session, 'video', signal);
-      product.rawVideoScript = text;
-      product.videos.forEach((video, index) => { video.prompt = prompts[index]; });
-      product.status = product.videos.every(video => video.status === 'success') ? 'success' : 'partial';
-      product.stage = 'Đã viết lại 3 prompt video.';
-      await this.save(product);
-    }, { videoPreparation: true });
+    const videos = onlyIndex === undefined ? product.videos : product.videos.filter(video => video.index === onlyIndex);
+    if (!videos.length) throw new Error('Video được chọn không có prompt để viết lại.');
+    return videos;
+  }
+
+  async rewriteSalesVideoPrompts(product, session, signal, onlyIndex) {
+    const videos = this.salesVideoRewriteTargets(product, onlyIndex);
+    const label = onlyIndex === undefined ? '3 prompt video' : `prompt Video ${onlyIndex}`;
+    product.stage = `Đang viết lại ${label}…`;
+    const { text, prompts } = await this.askSales(product, session, 'video', signal, undefined, true, onlyIndex);
+    if (onlyIndex === undefined) product.rawVideoScript = text;
+    else {
+      let previous = [];
+      try { previous = readSalesVideoItems(product.rawVideoScript) ?? []; } catch {}
+      const videoPrompts = Array.isArray(previous) ? previous.filter(item => item?.index !== onlyIndex) : [];
+      videoPrompts.push(...readSalesVideoItems(text));
+      product.rawVideoScript = JSON.stringify({ videoPrompts });
+    }
+    videos.forEach((video, index) => {
+      video.prompt = prompts[index];
+      video.referenceFiles = videoReferenceFiles(product, video);
+    });
+    product.status = product.videos.every(video => video.status === 'success') ? 'success' : 'partial';
+    product.stage = `Đã viết lại ${label}.`;
+    await this.save(product);
   }
 
   async generateVideos(product, flow, signal, onlyIndex) {
     signal.throwIfAborted();
-    const selected = onlyIndex === undefined ? product.videos.filter(item => item.status !== 'success') : [product.videos[onlyIndex]];
+    const selected = selectedSalesVideos(product, onlyIndex);
     if (!selected.length) return;
+    if (selected.some(video => changedVideoReferences(product, video).length)) {
+      throw new Error('Ảnh tham chiếu đã đổi. Hãy bấm Tiếp tục để cập nhật prompt trước khi tạo video.');
+    }
     const project = await this.projects.get(product.projectId);
     const refs = new Map();
     const items = [];
@@ -491,7 +616,7 @@ export class ProductWorkflow {
         if (!refs.has(index)) refs.set(index, await this.readGeneratedImage(product, project.directory, index));
         references.push(refs.get(index));
       }
-      let prompt = item.prompt;
+      let prompt = withSalesVideoScale(item.prompt, product, item.references);
       if (prompt.startsWith('### 1. ')) {
         prompt = withProductScale(prompt, product.productScale, true);
         if (product.background === 'factory') prompt += '\n\nTrong cảnh KOL, công nhân và dây chuyền có sẵn chỉ chuyển động nhẹ đúng công đoạn trong ảnh.';
@@ -501,6 +626,10 @@ export class ProductWorkflow {
     }
     const settings = product.settings;
     const input = validateFlowInput({ ...settings, kind: 'video', items }, flow.catalog);
+    for (const [index, video] of selected.entries()) {
+      input.items[index].salesVideoIndex = video.index;
+      input.items[index].salesReferenceFiles = videoReferenceFiles(product, video);
+    }
     signal.throwIfAborted();
     const context = await this.flowMedia.createJob(input, settings.accountId, product.flowProjectId);
     const { job } = context;
@@ -533,6 +662,10 @@ export class ProductWorkflow {
       }
       for (const item of [...selected, ...job.items]) if (item.status === 'pending') item.status = 'skipped';
     } finally {
+      for (const [index, item] of selected.entries()) {
+        const { accountId, accountName, attempts } = job.items[index];
+        Object.assign(item, { accountId, accountName, attempts });
+      }
       job.finishedAt = timestamp();
       await generation.updateCredits(signal);
       await this.flowMedia.saveJob(job);
@@ -546,7 +679,7 @@ export class ProductWorkflow {
     if (job.error) product.error = job.error;
   }
 
-  async resumeSales(product, sessions, settings, index, prompt) {
+  prepareSalesResume(product, settings, index, prompt) {
     if (!product.settings || runningProduct(product)) throw new Error('Bộ sản phẩm này chưa có cấu hình video hoặc đang chạy.');
     if (needsSalesImages(product)) throw new Error('Bấm Tiếp tục để hoàn tất các ảnh cần tạo hoặc chỉnh trước khi tạo video.');
     if (index !== undefined) {
@@ -557,8 +690,7 @@ export class ProductWorkflow {
     product.settings = settings;
     delete product.pauseAfterImages;
     delete product.error;
-    if (index === undefined && product.videos.every(item => item.status === 'success')) index = product.videoQueue?.index;
-    return this.startVideoPreparation(product, sessions.codex, index);
+    return retryVideoIndex(product, index);
   }
 
   async upgradeSales(product, settings, guide, templateIndex) {
@@ -567,15 +699,33 @@ export class ProductWorkflow {
     const { instructions, master, templateFile } = guide;
     Object.assign(product, { settings, template, priceVoice: priceVoice(master, templateFile, product.price), videos: [], source: { ...product.source, instructions, master, templateFile } });
   }
-  async prepareImageInputs(product, scenes, { ratio = product.settings?.aspect ?? '9:16', model } = {}) {
+  async prepareImageInputs(product, scenes, { ratio = product.settings?.aspect ?? '9:16', model, catalog } = {}) {
     const bindings = scenes.map((scene, index) => {
       const label = scene.index === null ? `Prompt ${index + 1}` : `Cảnh ${scene.index}`;
       const prompt = validatePrompts([scene.prompt])[0];
-      const binding = bindImagePrompt(product.settings ? withProductScale(prompt, product.productScale) : prompt, product.references, label, product.referenceLock);
+      const binding = bindImagePrompt(prompt, product.references, label, product.referenceLock);
       if (scene.referenceIds && (scene.referenceIds.length !== binding.referenceIds.length || scene.referenceIds.some((id, position) => id !== binding.referenceIds[position]))) {
         throw new Error(`${label} có danh sách ảnh đã lưu khác với mục B. Kiểm tra và lưu lại prompt của cảnh.`);
       }
-      return binding;
+      const saved = product.items[scene.index - 1];
+      const sameSources = saved?.prompt === scene.prompt ||
+        (saved?.referenceIds?.length === binding.referenceIds.length && saved.referenceIds.every(id => binding.referenceIds.includes(id)));
+      const previousScale = saved?.visualScale === undefined ? product.productScale : sameSources ? saved.visualScale : '';
+      if (!product.settings) return binding;
+      const legacyPoseScale = !saved?.visualPlan?.placement && /(?:bàn tay|ngón tay|lòng bàn tay)/iu.test(previousScale ?? '') &&
+        /(?<![\p{L}\p{N}])(?:đặt|nằm|giơ|nắm|đỡ|kẹp|chạm)(?![\p{L}\p{N}])/iu.test(previousScale);
+      const visualScale = legacyPoseScale ? '' : previousScale;
+      let locked = withProductScale(binding.prompt, visualScale);
+      const plan = saved?.prompt === scene.prompt ? saved.visualPlan : undefined;
+      if (plan) {
+        const roles = plan.support.map(({ role }, index) => `ẢNH ${index + 2} chỉ dùng để ${role.replace(/[.!?]+$/u, '')}.`);
+        locked += `\n\nẢnh nguồn: ẢNH 1 là ảnh chính để giữ đúng biến thể và tỷ lệ. ${roles.join(' ')}`.trimEnd();
+        if (plan.placement && plan.recognition) locked += ` Chi tiết nhận diện cần thấy: ${plan.recognition.replace(/[.!?]+$/u, '')}.`;
+      }
+      const supportRule = plan?.placement?.text ??
+        'Giữ nguyên cách đeo, treo, gắn hoặc đặt đã yêu cầu khi có điểm tựa thật. Khi giơ sản phẩm, cho thấy ngón tay hoặc bàn tay đang nắm thật vào phần giữ được. Lòng bàn tay mở chỉ đỡ từ bên dưới khi ngửa gần ngang. Nếu chưa có điểm nắm chắc, để sản phẩm tựa trên bề mặt phù hợp và để KOL giới thiệu bên cạnh.';
+      locked += `\n\nCách giữ sản phẩm trong cảnh, ưu tiên khi chỉ dẫn cũ mâu thuẫn: ${supportRule} Tư thế trong ảnh đo tỷ lệ chỉ làm mốc kích thước. Giữ trọng lượng sản phẩm trên điểm nắm hoặc điểm tựa đã chọn, tránh đặt vật áp vào lòng bàn tay dựng đứng mà không có ngón giữ.`;
+      return { ...binding, prompt: locked, visualScale };
     });
     const sources = new Map(product.references.map(image => [image.id, image]));
     const ids = new Set(bindings.flatMap(binding => binding.referenceIds));
@@ -584,15 +734,22 @@ export class ProductWorkflow {
       scenes.some(scene => scene.index === 1) ? this.kolImage(product) : null
     ]);
     const dataById = new Map(files);
-    return bindings.map(({ prompt, referenceIds }, index) => {
+    return bindings.map(({ prompt, referenceIds, visualScale }, index) => {
+      if (product.settings && scenes[index].index === 4) {
+        prompt += '\n\nẢnh cận toàn bộ sản phẩm: lấy trọn đường viền và các đầu cạnh, chừa biên nhỏ, giữ sắc nét toàn bộ; tay và đạo cụ không che chi tiết nhận diện.';
+      }
       const input = { prompt, references: referenceIds.map(id => dataById.get(id)), ratio, model };
       const scene = scenes[index].index === 1 ? withKolAppearance(input, kolImage) : input;
-      return { ...validateImageInput(scene), referenceIds };
+      if (catalog) {
+        const validated = validateFlowInput({ kind: 'image', prompts: [scene.prompt], references: scene.references, aspect: ratio, model }, catalog);
+        return { ...scene, prompt: validated.prompts[0], references: validated.references, referenceIds, visualScale };
+      }
+      return { ...validateImageInput(scene), referenceIds, visualScale };
     });
   }
 
   async generate(product, session, signal, selected = product.items.filter(item => item.status !== 'success'), inputs) {
-    inputs ??= await this.prepareImageInputs(product, selected);
+    inputs ??= await this.prepareImageInputs(product, selected, { model: session.imageModel, catalog: session.imageCatalog });
     for (const [index, item] of selected.entries()) {
       item.referenceIds = inputs[index].referenceIds;
       item.referenceCount = inputs[index].references.length;
@@ -601,9 +758,16 @@ export class ProductWorkflow {
     const job = { items: selected, total: selected.length, completed: 0, status: 'running', stage: 'Đang chuẩn bị tạo ảnh…' };
     await runImageBatch({ inputs, job, project: await this.projects.get(product.projectId), session, connect: this.connect, signal, save: async () => {
       for (const item of selected) {
-        if (item.status === 'success' && item.revision?.rewritten) {
+        if (item.status !== 'success') continue;
+        if (item.revision?.rewritten) {
           item.appliedRevision = item.revision.request;
           delete item.revision;
+        }
+        for (const video of product.videos ?? []) {
+          const index = video.references.indexOf(item.index);
+          if (index !== -1 && item.filename !== video.referenceFiles?.[index]) {
+            video.status = 'pending'; delete video.error;
+          }
         }
       }
       product.completed = product.items.filter(item => item.status === 'success').length;
@@ -626,8 +790,10 @@ export class ProductWorkflow {
     if (item.revision) throw new Error('Ảnh này có yêu cầu chỉnh sửa. Bấm Tiếp tục để viết lại prompt và tạo ảnh.');
     const updated = prompt === undefined ? item.prompt : validatePrompts([prompt])[0];
     const scene = { ...item, prompt: updated, referenceIds: updated === item.prompt ? item.referenceIds : undefined };
-    const inputs = await this.prepareImageInputs(product, [scene]);
-    item.prompt = product.settings ? withProductScale(updated, product.productScale) : updated;
+    const inputs = await this.prepareImageInputs(product, [scene], { model: session.imageModel, catalog: session.imageCatalog });
+    if (updated !== item.prompt) delete item.visualPlan;
+    item.prompt = product.settings ? withProductScale(updated, inputs[0].visualScale) : updated;
+    if (product.settings && item.visualScale !== undefined) item.visualScale = inputs[0].visualScale;
     item.referenceIds = inputs[0].referenceIds;
     item.referenceCount = inputs[0].references.length;
     const previousFilename = item.filename;

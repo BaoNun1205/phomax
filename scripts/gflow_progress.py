@@ -50,7 +50,7 @@ def install_video_progress(emit):
 
     @wraps(original)
     async def generate(self, *args, **kwargs):
-        # This adapter is scoped to the app's worker and pinned gflow 0.103.0.
+        # The worker reads DOM progress only on gflow's browser-driven video path.
         page, project_id = self._page, kwargs.get('project_id')
         observer = asyncio.create_task(watch_video_progress(page, project_id, emit)) if page and project_id else None
         try:

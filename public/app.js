@@ -1,4 +1,4 @@
-import { validatePrompts } from './compose.js';
+import { updateProjectAction, validatePrompts } from './compose.js';
 import { initTikTokSales } from './tiktok-sales.js';
 import { initFlowAccounts } from './flow.js';
 
@@ -9,10 +9,12 @@ const imageCache = new Map();
 const references = [];
 let referenceMode = 'shared', addingReferences = false, previewFilename = null, deletingImages = false, pendingDeletes = [];
 const markedImages = new Set();
-let projects = [], projectId = null, watchedJob = null, galleryVersion = 0, creatingProject = false, deletingProject = false, pendingProjectDelete = null;
+let projects = [], projectId = null, watchedJob = null, startingImageProject = null, galleryVersion = 0, creatingProject = false, deletingProject = false, pendingProjectDelete = null;
 const drafts = new Map();
 let sales = null, flowAccounts = null, salesWorking = false, lastView = 'images';
+let imageProjectActivity = {};
 let codexSession = null, codexBusy = false, scriptBackend = null;
+let imageBackend = null, imageBackendBusy = false;
 const accountTabs = ['flow', 'gpt', 'codex'];
 const salesTabs = { product: 'thong-tin', images: 'anh', videos: 'video' };
 const salesRoute = /^#\/ban-hang-tiktok(?:\/([0-9a-f-]{36}))?(?:\/([^/]+))?\/?$/;
@@ -33,6 +35,16 @@ function message(id, text, error = false) {
   $(id).className = text ? `message${error ? ' error' : ''}` : '';
   $(id).textContent = text;
 }
+function updateImageProjectAction(button) {
+  const id = button.dataset.deleteProjectId;
+  const local = startingImageProject === id || (busy && watchedJob?.projectId === id && watchedJob.status === 'running');
+  updateProjectAction(button, imageProjectActivity[id] ?? (local ? 'generating' : null), deletingProject);
+}
+
+function updateImageProjectActions() {
+  for (const button of document.querySelectorAll('[data-delete-project-id]')) updateImageProjectAction(button);
+}
+
 function renderSession() {
   const locked = busy || salesWorking;
   const usable = session.connected && !session.expired;
@@ -52,18 +64,19 @@ function renderSession() {
   $('account-plan').textContent = session.plan || '';
   $('account-checked').textContent = session.verifiedAt ? `Kiểm tra lúc ${new Date(session.verifiedAt).toLocaleString('vi-VN')}` : 'Chưa kiểm tra trạng thái với ChatGPT.';
   $('add-session').hidden = session.connected;
-  $('generation-account').options[0].textContent = session.connected ? (session.name || session.email || 'Tài khoản GPT') : 'Chưa có tài khoản GPT';
-  $('account-needed').hidden = usable;
   if ($('footer-account')) $('footer-account').textContent = usable ? 'Quản lý tài khoản GPT' : 'Đăng nhập GPT';
   for (const id of ['add-session', 'edit-session', 'save-session', 'confirm-remove']) $(id).disabled = locked;
   for (const id of ['check-session', 'refresh-account']) $(id).disabled = locked || !usable;
   $('logout').disabled = locked || !session.connected;
+  $('account-image-model').value = session.imageModel ?? 'gpt-image-2';
+  $('account-image-model').disabled = locked || !session.connected || !session.imageModel;
   $('ratio').disabled = busy;
   $('cancel').hidden = !jobId || watchedJob?.projectId !== projectId;
   $('cancel').disabled = false;
   $('job-progress').hidden = $('cancel').hidden;
-  for (const button of document.querySelectorAll('.delete-project-button:not([data-delete-product-id])')) button.disabled = locked || deletingProject;
+  updateImageProjectActions();
   renderCodexAccount();
+  renderImageBackend();
   renderComposer();
 }
 
@@ -75,6 +88,17 @@ function isSalesImageProject() {
 function renderComposer() {
   let count = 0, problem = '';
   const salesImages = isSalesImageProject();
+  const flowImages = salesImages && sales.product.settings && imageBackend?.provider === 'flow';
+  const usable = session.connected && !session.expired;
+  $('generation-account').options[0].textContent = flowImages ? 'Tài khoản Google Flow số 1'
+    : session.connected ? session.name || session.email || 'Tài khoản GPT' : 'Chưa có tài khoản GPT';
+  $('account-needed').hidden = flowImages || usable;
+  const ratio = $('ratio');
+  for (const option of ratio.options) {
+    option.hidden = option.disabled = flowImages && imageBackend.flowAspects.length
+      ? !imageBackend.flowAspects.includes(option.value) : option.hasAttribute('data-flow-only');
+  }
+  if (ratio.selectedOptions[0]?.disabled) ratio.value = flowImages ? sales.product.settings.aspect : 'auto';
   const cards = [...$('prompt-list').children];
   try { count = prompts().length; } catch (error) { if (cards.some(card => card.querySelector('textarea').value.trim())) problem = error.message; }
   $('prompt-count').textContent = `${count} prompt hợp lệ`;
@@ -95,7 +119,7 @@ function renderComposer() {
     : referenceMode === 'shared' ? 'Mỗi prompt sử dụng toàn bộ ảnh tham chiếu đã chọn.'
       : `Ảnh số 1 ghép prompt số 1, theo thứ tự. ${references.length} ảnh / ${count} prompt${mismatch ? ' — cần số lượng bằng nhau.' : '.'}`;
   $('pairing-hint').classList.toggle('input-error', mismatch);
-  $('generate').disabled = busy || salesWorking || addingReferences || !projectId || !session.connected || session.expired || !count || !!problem || mismatch;
+  $('generate').disabled = busy || salesWorking || addingReferences || !projectId || (!flowImages && !usable) || !count || !!problem || mismatch;
   $('generate-label').textContent = jobId && watchedJob?.projectId === projectId ? 'Đang tạo ảnh…' : `Tạo ${count || 0} prompt`;
   for (const id of ['pair-shared', 'pair-one-to-one', 'choose-references', 'choose-first-reference', 'reference-files']) $(id).disabled = busy || addingReferences;
   for (const button of $('reference-list').querySelectorAll('button')) button.disabled = busy || addingReferences;
@@ -219,14 +243,14 @@ function renderProjects() {
     link.dataset.projectId = project.id; link.textContent = project.name; link.title = project.name;
     const active = project.id === projectId && document.body.dataset.page === 'images';
     link.classList.toggle('active', active); if (active) link.setAttribute('aria-current', 'page');
-    row.append(link);
+    const remove = document.createElement('button');
+    remove.type = 'button'; remove.className = 'icon-button delete-project-button'; remove.dataset.deleteProjectId = project.id;
     if (project.id !== 'default') {
-      const remove = document.createElement('button');
-      remove.type = 'button'; remove.className = 'icon-button delete-project-button'; remove.dataset.deleteProjectId = project.id;
-      remove.title = 'Xóa dự án ' + project.name; remove.setAttribute('aria-label', remove.title); remove.append(icon('trash'));
-      remove.disabled = busy || salesWorking || deletingProject;
-      remove.addEventListener('click', () => askDeleteProject(project)); row.append(remove);
+      remove.dataset.deleteLabel = 'Xóa dự án ' + project.name;
+      remove.addEventListener('click', () => askDeleteProject(project));
     }
+    updateImageProjectAction(remove);
+    row.append(link, remove);
     return row;
   }));
 }
@@ -321,7 +345,8 @@ async function syncSalesWorkspace() {
   const workspace = $(pane === 'images' ? 'images-page' : 'flow-page');
   const empty = $('sales-workspace-empty');
   const isCurrent = () => location.hash === hash && salesPane === pane && sales?.product?.id === product?.id;
-  if (product?.status === 'queuedPreparation' && (pane === 'videos' || !product.items.length)) {
+  if ((['queuedPreparation', 'writing', 'queuedImages'].includes(product?.status) && (pane === 'videos' || !product.items.length)) ||
+      (['queuedVideoPrompts', 'writingVideos'].includes(product?.status) && pane === 'videos' && !id)) {
     workspace.hidden = true;
     empty.hidden = false;
     empty.textContent = product.stage;
@@ -334,7 +359,7 @@ async function syncSalesWorkspace() {
     return;
   }
   const items = pane === 'images' ? product.items : product.videos;
-  const key = JSON.stringify([pane, id, sales.busy, product.status, product.status === 'queuedVideos' && product.stage, items.map(item => [item.prompt, item.status, item.filename, item.media?.id, item.error, item.revision?.request])]);
+  const key = JSON.stringify([pane, id, sales.busy, product.status, product.status === 'queuedVideos' && product.stage, items.map(item => [item.prompt, item.status, item.filename, item.media?.id, item.error, item.warning, item.revision?.request]), pane === 'videos' && product.items.map(item => [item.filename, item.revision?.request])]);
   if (key === salesWorkspaceKey && !workspace.hidden) return;
   if (pane === 'images') {
     const promptsKey = JSON.stringify(items.map(item => item.prompt));
@@ -362,7 +387,8 @@ async function syncSalesWorkspace() {
         const blob = await response.blob();
         return new File([blob], filename, { type: blob.type });
       },
-      retry: (index, prompt) => sales.retry('videos', index, prompt)
+      retry: (index, prompt) => sales.retry('videos', index, prompt),
+      rewritePrompt: index => sales.rewriteVideoPrompt(index)
     });
   }
   if (!isCurrent()) return;
@@ -433,12 +459,19 @@ function renderCodexAccount() {
 
   $('script-backend-mode').disabled = locked || !scriptBackend;
   $('script-agy-model').disabled = locked || !scriptBackend;
+  const codexModel = $('script-codex-model');
+  codexModel.disabled = locked || !scriptBackend?.codexModels;
   $('script-connections-check').disabled = locked;
 
   if (scriptBackend && !codexBusy) {
     $('script-backend-mode').value = scriptBackend.mode;
     $('script-agy-model').value = scriptBackend.agyModel;
     $('script-agy-field').hidden = scriptBackend.mode === 'codex';
+    $('script-codex-field').hidden = scriptBackend.mode !== 'codex';
+    if (!codexModel.options.length && scriptBackend.codexModels) {
+      for (const [id, name] of Object.entries(scriptBackend.codexModels)) codexModel.add(new Option(name, id));
+    }
+    codexModel.value = scriptBackend.codexModel ?? '';
     $('script-mode-hint').hidden = scriptBackend.mode !== 'auto';
   }
   const agy = scriptBackend?.agy;
@@ -480,7 +513,52 @@ async function updateScriptBackend(patch) {
 
 $('script-backend-mode')?.addEventListener('change', event => updateScriptBackend({ mode: event.target.value }));
 $('script-agy-model')?.addEventListener('change', event => updateScriptBackend({ agyModel: event.target.value }));
+$('script-codex-model').addEventListener('change', event => updateScriptBackend({ codexModel: event.target.value }));
 $('script-connections-check').addEventListener('click', () => refreshCodexAccount(true));
+
+function renderImageBackend() {
+  const locked = busy || salesWorking || imageBackendBusy;
+  const provider = $('image-backend-provider');
+  provider.disabled = locked || !imageBackend;
+  $('image-gpt-model').disabled = locked || !session.connected || !session.imageModel;
+  $('image-flow-model').disabled = locked || !imageBackend?.flowModels.length;
+  const flow = imageBackend?.provider === 'flow';
+  $('image-gpt-field').hidden = flow;
+  $('image-flow-field').hidden = !flow;
+  if (!imageBackendBusy) {
+    provider.value = imageBackend?.provider ?? 'gpt';
+    $('image-gpt-model').value = session.imageModel ?? 'gpt-image-2';
+    $('image-flow-model').value = imageBackend?.flowModel ?? '';
+  }
+}
+
+async function refreshImageBackend() {
+  if (imageBackendBusy) return;
+  imageBackendBusy = true;
+  renderImageBackend();
+  try {
+    imageBackend = await api('/api/sales/image-backend');
+    $('image-flow-model').replaceChildren(...imageBackend.flowModels.map(model => new Option(model.label, model.id)));
+    $('image-backend-provider').options[1].disabled = !imageBackend.flowModels.length;
+    if (!imageBackend.flowModels.length) message('image-backend-message', 'Chưa tải được danh sách mô hình Google Flow.', true);
+  } catch (error) { message('image-backend-message', error.message, true); }
+  finally { imageBackendBusy = false; renderSession(); }
+}
+
+async function updateImageBackend(patch) {
+  imageBackendBusy = true;
+  renderImageBackend();
+  message('image-backend-message', 'Đang lưu cấu hình…');
+  try {
+    const next = await api('/api/sales/image-backend', { method: 'PUT', body: JSON.stringify(patch) });
+    imageBackend = { ...imageBackend, ...next };
+    message('image-backend-message', 'Đã lưu cấu hình.');
+  } catch (error) { message('image-backend-message', error.message, true); }
+  finally { imageBackendBusy = false; renderSession(); }
+}
+
+$('image-backend-provider').addEventListener('change', event => updateImageBackend({ provider: event.target.value }));
+$('image-flow-model').addEventListener('change', event => updateImageBackend({ flowModel: event.target.value }));
 
 $('codex-connect').addEventListener('click', () => {
   $('codex-title').textContent = codexSession?.connected ? 'Cập nhật phiên Codex' : 'Kết nối Codex';
@@ -596,7 +674,10 @@ async function route() {
     else {
       try { desiredTab = localStorage.getItem('phoma-account-tab') || 'gpt'; } catch { }
     }
-    if (switchAccountTab(desiredTab) === 'codex') refreshCodexAccount();
+    if (switchAccountTab(desiredTab) === 'codex') {
+      refreshCodexAccount();
+      refreshImageBackend();
+    }
     else flowAccounts?.refresh();
   } else {
     if (flowView) lastView = 'flow';
@@ -726,54 +807,8 @@ for (const button of document.querySelectorAll('[data-close]')) button.addEventL
   else if (button.dataset.close === 'choose-flow-project-dialog') { $('choose-flow-project-dialog').close(); }
   else if (button.dataset.close === 'flow-gpt-picker-dialog') { $('flow-gpt-picker-dialog').close(); }
   else if (button.dataset.close === 'flow-tray-picker-dialog') { $('flow-tray-picker-dialog').close(); }
-  else if (button.dataset.close === 'settings-dialog') { $('settings-dialog').close(); }
   else if (button.dataset.close === 'sales-image-edit-dialog') { if (!$('sales-image-edit-save').disabled) $('sales-image-edit-dialog').close(); }
   else if (!busy || ['preview-dialog', 'prompts-dialog'].includes(button.dataset.close)) $(button.dataset.close).close();
-});
-function showTelegramSettings(settings) {
-  $('telegram-chat-id').value = settings.chatId;
-  $('telegram-token').value = '';
-  $('telegram-token').required = !settings.configured;
-  $('telegram-token').placeholder = settings.configured ? 'Đã lưu · Để trống để giữ token hiện tại' : 'Token từ BotFather';
-}
-$('nav-settings').addEventListener('click', async () => {
-  closeSidebar();
-  showTelegramSettings({ chatId: '', configured: false });
-  $('nav-settings').disabled = true;
-  $('telegram-chat-id').disabled = true;
-  $('telegram-token').disabled = true;
-  $('telegram-settings-save').disabled = true;
-  message('telegram-settings-status', 'Đang tải cài đặt…');
-  $('settings-dialog').showModal();
-  try {
-    showTelegramSettings(await api('/api/settings/telegram'));
-    $('telegram-chat-id').disabled = false;
-    $('telegram-token').disabled = false;
-    $('telegram-settings-save').disabled = false;
-    message('telegram-settings-status', '');
-  } catch (error) { message('telegram-settings-status', error.message, true); }
-  finally { $('nav-settings').disabled = false; }
-});
-$('settings-dialog').addEventListener('close', () => { $('telegram-token').value = ''; });
-$('telegram-settings-form').addEventListener('submit', async event => {
-  event.preventDefault();
-  if ($('telegram-settings-save').disabled) return;
-  const body = JSON.stringify({ chatId: $('telegram-chat-id').value, token: $('telegram-token').value });
-  $('nav-settings').disabled = true;
-  $('telegram-settings-save').disabled = true;
-  $('telegram-chat-id').disabled = true;
-  $('telegram-token').disabled = true;
-  message('telegram-settings-status', 'Đang lưu cài đặt…');
-  try {
-    showTelegramSettings(await api('/api/settings/telegram', { method: 'PUT', body }));
-    message('telegram-settings-status', 'Đã lưu cài đặt Telegram.');
-  } catch (error) { message('telegram-settings-status', error.message, true); }
-  finally {
-    $('nav-settings').disabled = false;
-    $('telegram-chat-id').disabled = false;
-    $('telegram-token').disabled = false;
-    $('telegram-settings-save').disabled = false;
-  }
 });
 for (const id of ['session-dialog', 'remove-dialog']) $(id).addEventListener('cancel', event => { if (busy) event.preventDefault(); });
 $('session-dialog').addEventListener('close', () => { $('session').value = ''; message('session-error', ''); });
@@ -788,6 +823,20 @@ function editSession() {
 }
 $('add-session').addEventListener('click', editSession);
 $('edit-session').addEventListener('click', editSession);
+async function updateGptImageModel(event) {
+  const select = event.currentTarget, model = select.value;
+  const target = select.id === 'image-gpt-model' ? 'image-backend-message' : 'session-message';
+  const label = select.selectedOptions[0].textContent;
+  busy = true; renderSession(); select.value = model;
+  message(target, 'Đang lưu model tạo ảnh…');
+  try {
+    session = await api('/api/session/model', { method: 'PUT', body: JSON.stringify({ model }) });
+    message(target, `Đã chọn ${label} để tạo ảnh.`);
+  } catch (error) { message(target, error.message, true); }
+  finally { busy = false; renderSession(); }
+}
+$('image-gpt-model').replaceChildren(...Array.from($('account-image-model').options, option => option.cloneNode(true)));
+for (const id of ['account-image-model', 'image-gpt-model']) $(id).addEventListener('change', updateGptImageModel);
 $('session-form').addEventListener('submit', async event => {
   event.preventDefault(); busy = true; renderSession();
   try {
@@ -1083,7 +1132,7 @@ function renderJob(job, retry) {
       button.addEventListener('click', () => retry(index, $('prompt-list').querySelector(`[data-sales-image-index="${item.index - 1}"]`)?.value || item.prompt));
       row.append(button);
     }
-    if (item.error) { const detail = document.createElement('p'); detail.textContent = item.error; row.append(detail); }
+    if (item.error || item.warning) { const detail = document.createElement('p'); detail.textContent = item.error ?? item.warning; row.append(detail); }
     return row;
   }));
 }
@@ -1112,11 +1161,12 @@ $('image-form').addEventListener('submit', async event => {
   if (busy || salesWorking || addingReferences) return;
   let list;
   try { list = prompts(); } catch (error) { message('job-status', error.message, true); return; }
+  const targetProject = projectId;
   const salesImages = isSalesImageProject();
   const sceneIndices = salesImages ? filledPromptFields().map(input => input.dataset.salesImageIndex === undefined
     ? null : Number(input.dataset.salesImageIndex) + 1) : null;
-  busy = true; renderSession();
-  const targetProject = projectId, files = references.map(reference => reference.file), ratio = $('ratio').value, pairing = referenceMode;
+  busy = true; startingImageProject = targetProject; renderSession();
+  const files = references.map(reference => reference.file), ratio = $('ratio').value, pairing = referenceMode;
   message('job-status', 'Đang bắt đầu…');
   try {
     const images = [];
@@ -1124,11 +1174,12 @@ $('image-form').addEventListener('submit', async event => {
     const sources = salesImages ? { sceneIndices, referenceMode: 'by-scene' } : { references: images, referenceMode: pairing };
     const started = await api('/api/jobs', { method: 'POST', body: JSON.stringify({ projectId: targetProject, prompts: list, ratio, ...sources }) });
     watchedJob = started.job;
+    startingImageProject = null;
     rememberJob(started.job.id);
     await watchJob(started.job.id);
   } catch (error) {
-    message('job-status', error.status ? error.message : `${error.message} Nếu kết nối bị ngắt, kiểm tra ChatGPT trước khi gửi yêu cầu mới.`, true);
-  } finally { jobId = null; busy = false; renderSession(); }
+    message('job-status', error.status ? error.message : `${error.message} Kiểm tra trạng thái tác vụ trước khi gửi yêu cầu mới.`, true);
+  } finally { startingImageProject = null; jobId = null; busy = false; renderSession(); }
 });
 $('cancel').addEventListener('click', async () => {
   if (!jobId) return;
@@ -1145,7 +1196,22 @@ sales = initTikTokSales({ api, icon, readFileData: readReference, loadReferenceF
 } });
 if (!location.hash.startsWith('#/ban-hang-tiktok')) sales.loadHistory().catch(() => {});
 flowAccounts = initFlowAccounts({ api, readFileData: readReference, onVideoComplete: projectId => sales.refreshAfterVideo(projectId) });
+async function watchProjectActivity() {
+  try {
+    if (!document.hidden) {
+      const activity = await api('/api/project-activity');
+      imageProjectActivity = activity.images;
+      updateImageProjectActions();
+      sales.setProjectActivity(activity);
+      flowAccounts.setProjectActivity(activity.flow);
+    }
+  } catch {} finally {
+    setTimeout(watchProjectActivity, document.hidden ? 3500 : 1200);
+  }
+}
+watchProjectActivity();
 api('/api/session').then(value => { session = value; renderSession(); }).catch(error => message('job-status', error.message, true));
+refreshImageBackend();
 loadProjects().then(route).catch(error => message('gallery-message', error.message, true));
 try { const previous = localStorage.getItem('phoma-active-job'); if (previous && /^[0-9a-f-]{36}$/.test(previous)) watchJob(previous); } catch { }
 renderComposer();

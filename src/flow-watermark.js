@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -6,9 +7,25 @@ import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 
-export function cleanWatermarkFrames(gwrScript, input, output, reportProgress) {
+function watermarkRemoverScript() {
+  const defaultPath = 'D:\\Phomai\\tools\\gemini-watermark-remover\\bin\\gwr.mjs';
+  const script = process.env.GWR_CLI_PATH || (existsSync(defaultPath) ? defaultPath : path.resolve(import.meta.dirname, '../../tools/gemini-watermark-remover/bin/gwr.mjs'));
+  if (!existsSync(script)) throw new Error('Không tìm thấy công cụ xóa logo.');
+  return script;
+}
+
+export async function cleanWatermarkImage(input, output) {
+  const { stdout } = await run(process.execPath, [watermarkRemoverScript(), 'remove', input, '--output', output, '--json'], {
+    windowsHide: true, timeout: 120_000, maxBuffer: 2 * 1024 * 1024
+  });
+  const report = JSON.parse(stdout);
+  if (report.kind !== 'image' || typeof report.meta?.applied !== 'boolean') throw new Error('Công cụ xóa logo không trả báo cáo ảnh hợp lệ.');
+  return report.meta;
+}
+
+export function cleanWatermarkFrames(input, output, reportProgress) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [gwrScript, 'remove', input, '--output', output, '--video-frame-regions', '--json'], {
+    const child = spawn(process.execPath, [watermarkRemoverScript(), 'remove', input, '--output', output, '--video-frame-regions', '--json'], {
       windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH || 'D:\\Phomai\\tools\\playwright-browsers' }
     });

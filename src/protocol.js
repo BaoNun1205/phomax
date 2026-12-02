@@ -1,6 +1,6 @@
 import { validatePrompts } from '../public/compose.js';
 
-export const MODELS = ['gpt-image-2'];
+export const MODELS = ['gpt-image-2', 'gpt-image-2.6-sunburst'];
 export const RATIOS = ['auto', '1:1', '16:9', '9:16', '3:2', '2:3'];
 
 export function validateReferences(references = [], maximum = 8) {

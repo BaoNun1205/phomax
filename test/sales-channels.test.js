@@ -7,7 +7,7 @@ import test from 'node:test';
 import { ProductWorkflow, validateProductInput } from '../src/product-workflow.js';
 import { ProjectStore } from '../src/projects.js';
 
-test('existing projects default to ngoclinh and copies retain their selected channel across saves', async t => {
+test('existing projects default to ngoclinh and drafts retain their selected channel and background', async t => {
   const tempRoot = await realpath(os.tmpdir());
   const directory = await mkdtemp(path.join(tempRoot, 'sales-channel-test-'));
   t.after(async () => {
@@ -22,9 +22,10 @@ test('existing projects default to ngoclinh and copies retain their selected cha
   assert.equal((await workflow.get(original.id)).channelId, 'ngoclinh-review');
 
   const id = randomUUID();
-  const fields = { description: 'Sản phẩm dùng lại', price: '100000', channelId: 'bichtram-review' };
+  const fields = { description: 'Sản phẩm dùng lại', price: '100000', channelId: 'bichtram-review', background: 'product' };
   const draft = await workflow.saveDraft(id, fields);
   assert.equal(draft.channelId, 'bichtram-review');
+  assert.equal((await workflow.get(id)).background, 'product');
   assert.equal((await workflow.saveDraft(id, { ...fields, channelId: undefined })).channelId, 'bichtram-review');
   const input = validateProductInput({
     ...fields, requestId: id, templateIndex: 1, settings: { aspect: '9:16' },
@@ -36,7 +37,12 @@ test('existing projects default to ngoclinh and copies retain their selected cha
     templates: Array.from({ length: 15 }, (_, index) => ({ index: index + 1, name: `Mẫu ${index + 1}` }))
   };
   await workflow.createSales(input, guide, input.settings, null, 1);
-  assert.equal((await workflow.get(id)).channelId, 'bichtram-review');
+  const started = await workflow.get(id);
+  assert.equal(started.channelId, 'bichtram-review');
+  assert.equal(started.background, 'product');
+  assert.equal(validateProductInput({ ...input, background: 'default' }).background, undefined);
+  assert.equal(validateProductInput({ ...input, background: 'factory' }).background, 'factory');
+  assert.throws(() => validateProductInput({ ...input, background: 'invalid' }), /Chọn nền livestream/u);
   assert.equal((await workflow.get(original.id)).channelId, 'ngoclinh-review');
   assert.throws(() => validateProductInput({ ...input, channelId: 'unknown' }), /kênh KOL Review hợp lệ/u);
   await assert.rejects(workflow.saveDraft(randomUUID(), { ...fields, channelId: 'unknown' }), /kênh KOL Review hợp lệ/u);

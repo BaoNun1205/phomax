@@ -1,5 +1,5 @@
-import { validatePrompts } from './compose.js';
-import { DEFAULT_UPSCALE_SETTINGS, UPSCALE_PROFILE } from './upscale-settings.js';
+import { updateProjectAction, validatePrompts, videoDialogueWordCount } from './compose.js';
+import { DEFAULT_UPSCALE_SETTINGS, isCleanedVideo, isUpscaledVideo, UPSCALE_PROFILE } from './upscale-settings.js';
 
 const $ = id => document.getElementById(id);
 
@@ -35,15 +35,41 @@ function loadSavedSettings() {
 export function initFlowStudio({ api, readFileData, onComplete = async () => { }, onVideoComplete = async () => { } }) {
   let catalog, projects = [], projectId = 'default', accounts = [], refs = [], selectedRefIds = [], frames = { start: null, end: null }, frameTarget = 'start';
   let assetTray = [], videoCards = [], pickerTarget = null;
-  let job = null, polling = null, starting = false, adding = false, initialized = false, media = [], visible = 24, version = 0, previewId = null, confirmation = null;
+  let job = null, polling = null, starting = false, startingProject = null, adding = false, initialized = false, media = [], visible = 24, version = 0, previewId = null, confirmation = null;
+  let flowProjectActivity = null;
   let galleryLayout = 'grid';
   let watermarkJob = null;
+  const videoEnhancements = new Map();
   const selectedMedia = new Set();
   const drafts = new Map(), cache = new Map();
   const salesDraftKeys = new Map();
+  const attemptedVideoCards = new Set();
+  let videoSubmission = null;
   let salesContext = null;
 
-  const active = () => starting || job?.status === 'running' || Boolean(salesContext?.busy);
+  const active = () => starting || polling !== null || job?.status === 'running' || Boolean(salesContext?.busy);
+  function flowProjectStatus(id) {
+    if ([...videoEnhancements.values()].includes(id)) return 'enhancingVideo';
+    if (flowProjectActivity?.[id]) return flowProjectActivity[id];
+    if (startingProject?.id === id) return startingProject.status;
+    if (job?.projectId === id && job.status === 'running' && (!flowProjectActivity || polling === job.id)) {
+      return job.kind === 'image' ? 'generating' : 'generatingVideos';
+    }
+    return watermarkJob?.projectId === id ? 'videoWork' : null;
+  }
+  const projectBusy = id => Boolean(flowProjectStatus(id));
+
+  function updateFlowProjectActions() {
+    for (const button of document.querySelectorAll('[data-flow-delete-project-id]')) {
+      updateProjectAction(button, flowProjectStatus(button.dataset.flowDeleteProjectId));
+    }
+    const action = $('flow-project-delete');
+    if (action) {
+      action.dataset.deleteLabel = projectId === 'default' ? '' : 'Xóa dự án Flow';
+      updateProjectAction(action, flowProjectStatus(projectId));
+      action.hidden ||= Boolean(salesContext);
+    }
+  }
   const model = () => catalog?.[$('flow-kind').value]?.models.find(item => item.aliases.includes($('flow-model').value));
   const getSelectedRefs = () => selectedRefIds.map(id => refs.find(item => item.id === id)).filter(Boolean);
 
@@ -123,6 +149,75 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     } catch (error) {
       message('flow-phone-usb-status', error.message, true);
     } finally { updateUsbControls(false); }
+  });
+
+  const wifiDialog = $('flow-phone-wifi-dialog');
+  const wifiNetwork = $('flow-phone-wifi-network');
+  const wifiCopy = $('flow-phone-wifi-copy');
+  const wifiRefresh = $('flow-phone-wifi-refresh');
+  let wifiItem, wifiLink, wifiQrUrl, wifiExpiry, wifiRequest = 0;
+
+  function clearWifiCode() {
+    clearTimeout(wifiExpiry);
+    if (wifiQrUrl) URL.revokeObjectURL(wifiQrUrl);
+    wifiLink = wifiQrUrl = null;
+    $('flow-phone-wifi-qr').removeAttribute('src');
+    $('flow-phone-wifi-preview').hidden = true;
+    wifiCopy.disabled = true;
+  }
+
+  async function showWifiCode(address) {
+    const { projectId, id } = wifiItem;
+    const request = ++wifiRequest;
+    clearWifiCode();
+    wifiNetwork.disabled = true;
+    wifiRefresh.disabled = true;
+    message('flow-phone-wifi-status', 'Đang tạo mã QR…');
+    try {
+      const share = await api(`/api/flow/media/${projectId}/${id}/phone-wifi`, {
+        method: 'POST', body: JSON.stringify({ address })
+      });
+      if (request !== wifiRequest) return;
+      wifiLink = share.url;
+      wifiQrUrl = URL.createObjectURL(new Blob([share.qrSvg], { type: 'image/svg+xml' }));
+      wifiNetwork.replaceChildren(...share.networks.map(({ name, address }) => new Option(`${name} · ${address}`, address)));
+      wifiNetwork.value = share.address;
+      $('flow-phone-wifi-network-field').hidden = share.networks.length < 2;
+      $('flow-phone-wifi-qr').src = wifiQrUrl;
+      $('flow-phone-wifi-expiry').textContent = `Mã có hiệu lực đến ${new Date(share.expiresAt).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}.`;
+      $('flow-phone-wifi-preview').hidden = false;
+      wifiCopy.disabled = false;
+      message('flow-phone-wifi-status');
+      wifiExpiry = setTimeout(() => {
+        clearWifiCode();
+        message('flow-phone-wifi-status', 'Mã QR đã hết hạn. Bấm Tạo mã mới để tải video.');
+      }, Math.max(0, share.expiresAt - Date.now()));
+    } catch (error) {
+      if (request === wifiRequest) {
+        const text = error.status === 404 && error.message === 'Không tìm thấy đường dẫn.'
+          ? 'Máy chủ chưa nạp tính năng QR. Hãy tải lại Phomax khi các tác vụ đang chạy đã xong.'
+          : error.message;
+        message('flow-phone-wifi-status', text, true);
+      }
+    } finally {
+      if (request === wifiRequest) wifiNetwork.disabled = wifiRefresh.disabled = false;
+    }
+  }
+
+  wifiNetwork.addEventListener('change', () => showWifiCode(wifiNetwork.value));
+  wifiRefresh.addEventListener('click', () => showWifiCode(wifiNetwork.value || undefined));
+  wifiCopy.addEventListener('click', async () => {
+    if (!wifiLink) return;
+    try {
+      await navigator.clipboard.writeText(wifiLink);
+      message('flow-phone-wifi-status', 'Đã sao chép liên kết tải video.');
+    } catch (error) { message('flow-phone-wifi-status', error.message, true); }
+  });
+  wifiDialog.addEventListener('close', () => {
+    wifiRequest++;
+    clearWifiCode();
+    wifiNetwork.replaceChildren();
+    $('flow-phone-wifi-network-field').hidden = true;
   });
 
   function prompts() {
@@ -362,6 +457,30 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     };
   }
 
+  function validVideoCard(card) {
+    return Boolean(card.prompt.trim() && (card.mode !== 'frames' || card.startImage) &&
+      (card.mode !== 'reference' || card.references.length));
+  }
+
+  function usesApprovedSalesImages(card, context) {
+    const references = context?.job.items[card.salesIndex]?.references;
+    return card.mode === 'reference' && references?.length === card.references.length &&
+      references.every((number, index) => context.imageItems[number - 1]?.filename === card.references[index].file.name);
+  }
+
+  function usesSalesVideoQueue(card) {
+    if (!salesContext?.savedSettings || !usesApprovedSalesImages(card, salesContext)) return false;
+    const { settings, savedSettings } = salesContext;
+    return (card.model || settings.model) === savedSettings.model &&
+      Number(card.duration || settings.duration) === Number(savedSettings.duration) &&
+      settings.aspect === savedSettings.aspect && settings.resolution === savedSettings.resolution;
+  }
+
+  function videoNumber(item) {
+    const submitted = job?.id === videoSubmission?.id ? videoSubmission?.cards[item.index]?.number : undefined;
+    return submitted ?? item.salesVideoIndex ?? item.index + 1;
+  }
+
   function getEffectiveModelForCard(card) {
     const alias = card?.model || $('flow-model')?.value || 'veo-lite';
     return catalog?.['video']?.models.find(m => m.aliases.includes(alias)) || null;
@@ -444,10 +563,21 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
         <strong class="flow-card-title">Video ${index + 1}</strong>
       </div>
       <div class="flow-card-actions">
+        <button type="button" class="button secondary flow-card-generate" disabled><svg class="icon" aria-hidden="true"><use href="#i-video" /></svg><span>Tạo video</span></button>
         <button type="button" class="text-link text-button flow-card-clone" title="Nhân bản video này">Sao chép</button>
         <button type="button" class="icon-button flow-card-delete" title="Xóa video này" aria-label="Xóa video"><svg class="icon"><use href="#i-close" /></svg></button>
       </div>
     `;
+
+    const generate = header.querySelector('.flow-card-generate');
+    generate.addEventListener('click', () => {
+      if (generate.disabled) return;
+      if (usesSalesVideoQueue(card)) {
+        salesContext.retry(card.salesIndex, card.prompt.trim());
+      } else {
+        generateOnFlow([card]);
+      }
+    });
 
     header.querySelector('.flow-card-clone').addEventListener('click', () => {
       const idx = videoCards.indexOf(card);
@@ -467,6 +597,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     });
 
     header.querySelector('.flow-card-delete').addEventListener('click', () => {
+      attemptedVideoCards.delete(card.id);
       if (videoCards.length <= 1) {
         card.prompt = '';
         card.startImage = null;
@@ -552,20 +683,56 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     promptRow.className = 'flow-card-prompt-row';
     const promptBar = document.createElement('div');
     promptBar.className = 'flow-card-prompt-bar';
-    const charCount = document.createElement('span');
-    charCount.className = 'flow-card-char-count';
-    charCount.textContent = card.prompt ? `${card.prompt.length} ký tự` : '';
-    promptBar.innerHTML = `<label>Nội dung / Chuyển động:</label>`;
-    promptBar.append(charCount);
+    const promptLabel = document.createElement('label');
+    promptLabel.textContent = 'Nội dung / Chuyển động';
+    const promptActions = document.createElement('div');
+    promptActions.className = 'flow-card-prompt-actions';
+    const wordCount = document.createElement('span');
+    wordCount.className = 'flow-card-word-count';
+    promptActions.append(wordCount);
+    if (salesContext && card.salesIndex !== undefined) {
+      const rewrite = document.createElement('button');
+      rewrite.type = 'button';
+      rewrite.className = 'icon-button flow-card-rewrite-prompt';
+      rewrite.title = 'Tạo lại prompt';
+      rewrite.setAttribute('aria-label', rewrite.title);
+      rewrite.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-redo" /></svg>';
+      rewrite.addEventListener('click', () => salesContext?.rewritePrompt(card.salesIndex));
+      promptActions.append(rewrite);
+    }
+    const view = document.createElement('button');
+    view.type = 'button';
+    view.className = 'icon-button flow-card-view-prompt';
+    view.title = 'Xem rõ prompt';
+    view.setAttribute('aria-label', view.title);
+    view.setAttribute('aria-haspopup', 'dialog');
+    view.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-expand" /></svg>';
+    view.addEventListener('click', () => {
+      const prompt = $('flow-video-prompt-text');
+      $('flow-video-prompt-title').textContent = `Prompt Video ${videoCards.indexOf(card) + 1}`;
+      prompt.textContent = card.prompt;
+      $('flow-video-prompt-dialog').showModal();
+      prompt.scrollTop = 0;
+    });
+    promptActions.append(view);
+    promptBar.append(promptLabel, promptActions);
 
     const textarea = document.createElement('textarea');
+    textarea.id = 'flow-video-prompt-' + card.id;
+    promptLabel.htmlFor = textarea.id;
     textarea.className = 'flow-card-prompt';
     textarea.rows = 3;
     textarea.placeholder = 'Mô tả nội dung, hành động, góc máy hoặc chuyển động cho video này…';
     textarea.value = card.prompt || '';
+    const updatePromptTools = () => {
+      const words = videoDialogueWordCount(card.prompt);
+      wordCount.textContent = words ? `${words} từ` : '';
+      view.disabled = !card.prompt.trim();
+    };
+    updatePromptTools();
     textarea.addEventListener('input', () => {
       card.prompt = textarea.value;
-      charCount.textContent = textarea.value ? `${textarea.value.length} ký tự` : '';
+      updatePromptTools();
       controls();
       saveDraft();
     });
@@ -848,14 +1015,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     let valid = false;
 
     if (isVideo) {
-      if (videoCards.length > 0) {
-        valid = videoCards.every(c => {
-          if (!c.prompt || !c.prompt.trim()) return false;
-          if (c.mode === 'frames' && !c.startImage) return false;
-          if (c.mode === 'reference' && c.references.length === 0) return false;
-          return true;
-        });
-      }
+      valid = videoCards.length > 0 && videoCards.every(validVideoCard);
     } else {
       try { validatePrompts(prompts()); valid = true; } catch { }
       const activeRefs = getSelectedRefs();
@@ -869,22 +1029,36 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     const accountOK = automatic ? available > 0 : selected?.enabled && !selected.busy && selected.runtime?.state !== 'logging_in' && ['ready', 'empty', 'unknown_credits'].includes(selected.status);
 
     $('flow-account-hint').textContent = automatic
-      ? `Tự chuyển trong ${available} tài khoản dùng được. Nếu Flow từ chối do thiếu credit hoặc hạn mức, hồ sơ nghỉ đến giờ làm mới.`
+      ? `Xoay vòng ${available} tài khoản dùng được theo thứ tự từ trên xuống, tiếp tục ở đợt sau. Hồ sơ thiếu credit hoặc chạm hạn mức nghỉ đến giờ làm mới.`
       : 'Mỗi đợt dùng đúng tài khoản đã chọn.';
 
-    $('flow-generate').disabled = active() || adding || !catalog || !model() || !accountOK || !valid;
+    const locked = active() || adding;
+    const canGenerate = !locked && catalog && model() && accountOK;
+    $('flow-generate').disabled = !canGenerate || !valid;
     $('flow-stop').hidden = !active() || Boolean(salesContext && job === salesContext.job);
     $('flow-stop').disabled = starting;
-    $('flow-project-delete').disabled = active() || projectId === 'default';
-    $('flow-project-delete').hidden = $('flow-project-add').hidden = Boolean(salesContext);
+    updateFlowProjectActions();
+    $('flow-project-add').hidden = Boolean(salesContext);
     $('flow-project').disabled = Boolean(salesContext);
 
     for (const id of ['flow-generation-account', 'flow-kind', 'flow-model', 'flow-aspect', 'flow-duration', 'flow-count', 'flow-mode', 'flow-add-video', 'flow-add-prompt']) {
       if ($(id)) $(id).disabled = active() || adding;
     }
-    for (const element of $('flow-prompts').querySelectorAll('textarea,button,select,input')) {
-      element.disabled = active();
+    const promptList = $('flow-prompts');
+    for (const element of promptList.querySelectorAll('textarea,button:not(.flow-card-view-prompt,.flow-card-generate),select,input')) {
+      element.disabled = active() || (element.classList.contains('flow-card-rewrite-prompt') && !salesContext?.canRewrite);
     }
+    if (isVideo) promptList.querySelectorAll('.flow-card-generate').forEach((button, index) => {
+      const card = videoCards[index];
+      const previous = salesContext?.job.items[card.salesIndex];
+      const attempted = attemptedVideoCards.has(card.id) || previous?.media || previous?.attempts?.length ||
+        ['success', 'error', 'cancelled', 'interrupted'].includes(previous?.status);
+      const label = attempted ? 'Tạo lại video' : 'Tạo video';
+      button.querySelector('span').textContent = label;
+      button.querySelector('use').setAttribute('href', attempted ? '#i-redo' : '#i-video');
+      button.setAttribute('aria-label', `${label} ${index + 1}`);
+      button.disabled = locked || !validVideoCard(card) || (!usesSalesVideoQueue(card) && !canGenerate);
+    });
 
     const count = isVideo ? videoCards.length : prompts().length;
     if ($('flow-prompt-count')) {
@@ -892,7 +1066,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     }
     const generateLabel = $('flow-generate-label');
     const labelText = active()
-      ? 'Đang tạo trên Flow…'
+      ? salesContext?.writingPrompt || 'Đang tạo trên Flow…'
       : isVideo
         ? `Tạo ${count || 1} video trên Flow`
         : `Tạo ${count || 1} ảnh trên Flow`;
@@ -901,14 +1075,14 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
 
     const progress = $('flow-job-progress');
     if (progress) {
-      progress.hidden = !active();
+      progress.hidden = !active() || Boolean(salesContext?.writingPrompt);
       const item = job?.kind === 'video' && job.items.find(item => item.status === 'running');
       const percent = item?.percent;
       const known = typeof percent === 'number' && Number.isFinite(percent) && percent >= 0 && percent <= 100;
       progress.classList.toggle('has-percent', known);
       progress.setAttribute('role', 'progressbar');
       progress.setAttribute('aria-valuemin', '0'); progress.setAttribute('aria-valuemax', '100');
-      progress.setAttribute('aria-label', known ? `Video ${item.index + 1} · Flow ${percent}%` : 'Đang xử lý Flow');
+      progress.setAttribute('aria-label', known ? `Video ${videoNumber(item)} · Flow ${percent}%` : 'Đang xử lý Flow');
       if (known) progress.setAttribute('aria-valuenow', String(percent)); else progress.removeAttribute('aria-valuenow');
       progress.firstElementChild.style.width = known ? `${percent}%` : '';
     }
@@ -1060,7 +1234,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     if ($('flow-add-prompt')) $('flow-add-prompt').hidden = isVideo;
     if ($('flow-list-title')) $('flow-list-title').textContent = isVideo ? 'Danh sách Video tạo hàng loạt' : 'Prompt tạo ảnh Flow';
     if ($('flow-list-hint')) $('flow-list-hint').textContent = isVideo
-      ? 'Mỗi video được cài đặt riêng: Khung hình, Thành phần, hoặc Chỉ dùng chữ. Tạo tuần tự một lần cho toàn bộ danh sách.'
+      ? 'Bạn có thể tạo riêng từng video hoặc chạy cả danh sách theo thứ tự.'
       : 'Mỗi ô tạo một ảnh. Bạn có thể viết dài và xuống dòng trong cùng một ô.';
 
     if (changeKind) {
@@ -1405,34 +1579,19 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
           selectProject(project.id);
           location.hash = project.id === 'default' ? '#/veo3' : '#/veo3/' + project.id;
         });
-        row.append(link);
-
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'icon-button delete-project-button flow-delete-project-button';
+        remove.dataset.flowDeleteProjectId = project.id;
         if (project.id !== 'default') {
-          const remove = document.createElement('button');
-          remove.type = 'button';
-          remove.className = 'icon-button delete-project-button flow-delete-project-button';
-          remove.dataset.flowDeleteProjectId = project.id;
-          remove.title = 'Xóa dự án ' + project.name;
-          remove.setAttribute('aria-label', remove.title);
-          remove.innerHTML = '<svg class="icon"><use href="#i-trash" /></svg>';
-          remove.disabled = active();
+          remove.dataset.deleteLabel = 'Xóa dự án ' + project.name;
           remove.addEventListener('click', event => {
             event.stopPropagation();
-            const id = project.id;
-            confirm('Xóa dự án video?', `Xóa “${project.name}” cùng toàn bộ video và ảnh trên máy? Thao tác không thể hoàn tác trong ứng dụng.`, async () => {
-              await api('/api/flow/projects/' + id, { method: 'DELETE' });
-              drafts.delete(id);
-              ({ projects } = await api('/api/flow/projects'));
-              if (projectId === id) {
-                await selectProject('default');
-                location.hash = '#/veo3';
-              } else {
-                renderProjects();
-              }
-            });
+            askDeleteProject(project.id, project.name);
           });
-          row.append(remove);
         }
+        updateProjectAction(remove, flowProjectStatus(project.id));
+        row.append(link, remove);
         return row;
       }));
     }
@@ -1457,27 +1616,6 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     } catch (error) {
       message('flow-media-status', error.message, true);
     }
-  }
-
-  function isCleanedVideo(item) {
-    if (!item) return false;
-    return Boolean(
-      item.cleaned ||
-      item.isClean ||
-      item.prompt?.startsWith('[Đã xóa logo]') ||
-      item.model?.endsWith('-clean') ||
-      item.model === 'veo-clean'
-    );
-  }
-
-  function isUpscaledVideo(item) {
-    if (!item) return false;
-    return Boolean(
-      item.upscaled ||
-      item.resolution === '1080p' ||
-      item.prompt?.startsWith('[1080p]') ||
-      item.model?.includes('1080p')
-    );
   }
 
   function getUpscaleSettings() {
@@ -1669,22 +1807,40 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     }
   }
 
+  async function runVideoEnhancement(item, button) {
+    if (videoEnhancements.has(item.id)) return;
+    const targetProject = item.projectId;
+    videoEnhancements.set(item.id, targetProject);
+    button.disabled = true;
+    updateFlowProjectActions();
+    if (projectId === targetProject) message('flow-media-status', 'Đang chuẩn bị xóa logo và nâng lên Ultra HD…');
+    try {
+      const [result] = await streamMediaOperation('/api/flow/enhance-video', {
+        projectId: targetProject, mediaId: item.id, options: getUpscaleSettings()
+      }, 'xóa logo và nâng lên Ultra HD', progress => {
+        if (projectId !== targetProject) return;
+        const step = progress.stage === 'logo' ? 'Đang xóa logo' : 'Đang nâng lên Ultra HD 1080p';
+        message('flow-media-status', `${step} · ${progress.percent}%`);
+      });
+      if (projectId === targetProject) {
+        await refreshGallery();
+        message('flow-media-status', result?.id === item.id ? 'Video đã xóa logo và đạt Ultra HD 1080p.' : 'Đã lưu bản xóa logo và Ultra HD 1080p.');
+      }
+    } catch (error) {
+      if (projectId === targetProject) message('flow-media-status', error.message, true);
+    } finally {
+      videoEnhancements.delete(item.id);
+      const currentButton = $('flow-gallery').querySelector(`[data-flow-enhance="${item.id}"]`);
+      if (currentButton) currentButton.disabled = false;
+      updateFlowProjectActions();
+    }
+  }
+
   function renderWatermarkProgress() {
     const progress = $('flow-watermark-progress');
     progress.hidden = !watermarkJob;
-    const currentId = watermarkJob?.projectId === projectId
-      ? watermarkJob.mediaIds[watermarkJob.videoIndex - 1] : null;
-    const percent = watermarkJob?.percent;
-    for (const button of $('flow-gallery').querySelectorAll('[data-flow-watermark]')) {
-      const current = button.dataset.flowWatermark === currentId;
-      button.disabled = Boolean(watermarkJob);
-      button.querySelector('svg').toggleAttribute('hidden', current);
-      const label = button.querySelector('.flow-watermark-percent');
-      label.hidden = !current;
-      if (current) label.textContent = percent == null ? '…' : `${percent}%`;
-    }
     if (!watermarkJob) return;
-    const { mediaIds, videoIndex } = watermarkJob;
+    const { mediaIds, videoIndex, percent } = watermarkJob;
     let status = 'Đang chuẩn bị xóa logo…';
     if (percent == null) {
       progress.removeAttribute('value');
@@ -1756,7 +1912,8 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     $('flow-preview-image').hidden = item.kind !== 'image';
     $('flow-preview-video').hidden = item.kind !== 'video';
     $(item.kind === 'image' ? 'flow-preview-image' : 'flow-preview-video').src = data.url;
-    $('flow-preview-prompt').textContent = item.prompt;
+    $('flow-preview-prompt').hidden = item.kind === 'video';
+    $('flow-preview-prompt').textContent = item.kind === 'image' ? item.prompt : '';
     $('flow-preview').showModal();
   }
 
@@ -1788,7 +1945,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
       const card = document.createElement('article'), description = document.createElement('p'), actions = document.createElement('div');
       card.className = 'flow-result image-card';
       card.dataset.flowMedia = item.id;
-      card.title = item.prompt;
+      if (item.kind === 'image') card.title = item.prompt;
       if (selectedMedia.has(item.id)) card.classList.add('selected');
 
       const selectionLabel = document.createElement('label');
@@ -1841,7 +1998,6 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
         return element;
       };
 
-      actionButton('Tải về', 'download', () => download(item));
       const isVideo = item.kind === 'video';
       if (isVideo) {
         actionButton('Gửi sang điện thoại qua USB', 'phone', () => {
@@ -1849,16 +2005,18 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
           usbDialog.showModal();
           return refreshUsbDevices();
         });
-        actionButton('Gửi qua Telegram', 'send', async event => {
-          const button = event.currentTarget;
-          button.disabled = true;
-          message('flow-media-status', 'Đang gửi video qua Telegram…');
-          try {
-            await api(`/api/flow/media/${item.projectId}/${item.id}/telegram`, { method: 'POST' });
-            message('flow-media-status', 'Đã gửi video qua Telegram dưới dạng tài liệu.');
-          } finally { button.disabled = false; }
+        actionButton('Gửi video qua Wi-Fi bằng mã QR', 'qr', () => {
+          wifiItem = item;
+          wifiDialog.showModal();
+          return showWifiCode();
         });
-      }
+        const isClean = isCleanedVideo(item);
+        const label = isClean && isUpscaled ? 'Video đã xóa logo và đạt Ultra HD 1080p'
+          : isClean ? 'Nâng lên Ultra HD 1080p' : isUpscaled ? 'Xóa logo, giữ độ phân giải 1080p' : 'Xóa logo + Ultra HD 1080p';
+        const enhance = actionButton(label, 'video-enhance', event => runVideoEnhancement(item, event.currentTarget));
+        if (!(isClean && isUpscaled)) enhance.dataset.flowEnhance = item.id;
+        enhance.disabled = isClean && isUpscaled || videoEnhancements.has(item.id);
+      } else actionButton('Tải về', 'download', () => download(item));
       actionButton(isVideo ? 'Mở trong thư mục' : 'Mở thư mục chứa tệp (Ctrl+Click để mở ảnh trực tiếp)', 'folder', async event => {
         const action = !isVideo && event.ctrlKey ? 'open' : 'reveal';
         await api(`/api/flow/media/${item.projectId}/${item.id}/${action}`, { method: 'POST' });
@@ -1887,39 +2045,6 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
         selectedMedia.delete(item.id);
         await refreshGallery();
       }), true);
-      if (item.kind === 'video') {
-        const isClean = isCleanedVideo(item);
-        const sparkBtn = actionButton(
-          isClean ? 'Video này đã được xóa logo' : 'Xóa logo',
-          'spark',
-          () => runRemoveWatermarks([item.id], item.projectId)
-        );
-        if (isClean) {
-          sparkBtn.disabled = true;
-          sparkBtn.classList.add('disabled');
-          sparkBtn.setAttribute('aria-disabled', 'true');
-        } else {
-          sparkBtn.dataset.flowWatermark = item.id;
-          const progressLabel = document.createElement('span');
-          progressLabel.className = 'flow-watermark-percent';
-          progressLabel.hidden = true;
-          sparkBtn.append(progressLabel);
-        }
-
-        const upscaleBtn = actionButton(
-          isUpscaled ? 'Video này đã được upscale 1080p' : 'Upscale 1080p (Lanczos + CAS)',
-          'upscale',
-          async () => {
-            if (isUpscaled) return;
-            openUpscaleDialog([item.id]);
-          }
-        );
-        if (isUpscaled) {
-          upscaleBtn.disabled = true;
-          upscaleBtn.classList.add('disabled');
-          upscaleBtn.setAttribute('aria-disabled', 'true');
-        }
-      }
       if (item.kind === 'image') {
         const image = document.createElement('img');
         image.alt = 'Ảnh tạo bằng Flow';
@@ -2014,7 +2139,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
         }).catch(error => message('flow-media-status', error.message, true));
 
         videoContainer.append(video, playOverlay, durationBadge, enlargeBtn);
-        card.append(selectionLabel, videoContainer, description, actions);
+        card.append(selectionLabel, videoContainer, actions);
       }
 
       return card;
@@ -2030,24 +2155,17 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     const labels = { pending: 'Đang chờ', running: 'Đang tạo', success: 'Hoàn tất', error: 'Lỗi', cancelled: 'Đã dừng', skipped: 'Chưa gửi', interrupted: 'Bị gián đoạn' };
     $('flow-job-items').replaceChildren(...job.items.map(item => {
       const li = document.createElement('li');
-      const itemTitle = job.kind === 'video' ? `Video ${item.index + 1}` : `Prompt ${item.index + 1}`;
-      li.textContent = `${itemTitle}: ${labels[item.status] || item.status}${item.status === 'running' && Number.isFinite(item.percent) ? ` · Flow ${item.percent}%` : ''}${item.accountName ? ' · ' + item.accountName : ''}${item.error ? ' · ' + item.error : ''}`;
+      const itemTitle = job.kind === 'video' ? `Video ${videoNumber(item)}` : `Prompt ${item.index + 1}`;
+      const account = item.accountName && !item.error?.startsWith('Tài khoản Flow “') ? ' · ' + item.accountName : '';
+      const issue = item.error ?? item.warning;
+      li.textContent = `${itemTitle}: ${labels[item.status] || item.status}${item.status === 'running' && Number.isFinite(item.percent) ? ` · Flow ${item.percent}%` : ''}${account}${issue ? ' · ' + issue : ''}`;
       for (const attempt of item.attempts ?? []) {
         const detail = document.createElement('small');
         detail.className = 'flow-attempt';
-        detail.textContent = `${attempt.accountName}: ${labels[attempt.status] || attempt.status}${attempt.kind ? ' · ' + attempt.kind : ''}`;
+        const email = attempt.accountEmail ? ` (${attempt.accountEmail})` : '';
+        const reason = attempt.status === 'error' ? attempt.error || attempt.kind : '';
+        detail.textContent = `${attempt.accountName}${email}: ${labels[attempt.status] || attempt.status}${reason ? ' · ' + reason : ''}`;
         li.append(detail);
-      }
-      if (salesContext && job === salesContext.job) {
-        const button = document.createElement('button');
-        button.type = 'button'; button.className = 'text-link text-button sales-video-retry';
-        button.textContent = 'Tạo lại video ' + (item.index + 1);
-        button.disabled = active();
-        button.addEventListener('click', () => {
-          const card = videoCards.find(entry => entry.salesIndex === item.index);
-          salesContext?.retry(item.index, card?.prompt || item.prompt);
-        });
-        li.append(button);
       }
       return li;
     }));
@@ -2065,6 +2183,14 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
       for (; ;) {
         const { job: current } = await api('/api/flow/jobs/' + id);
         job = current;
+        if (id === videoSubmission?.id) {
+          for (const item of current.items) {
+            const submitted = videoSubmission.cards[item.index];
+            if (submitted && ['running', 'success', 'error', 'cancelled', 'interrupted'].includes(item.status)) {
+              attemptedVideoCards.add(submitted.card.id);
+            }
+          }
+        }
         renderJob();
         const completedCount = current.items.filter(item => item.status === 'success').length;
         let galleryRefreshed = false;
@@ -2103,7 +2229,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     controls();
   }
 
-  async function showSales(product, { isCurrent, busy, sharedSettings, loadImage, retry }) {
+  async function showSales(product, { isCurrent, busy, sharedSettings, loadImage, retry, rewritePrompt }) {
     const id = product.flowProjectId;
     const entering = salesContext?.id !== product.id || projectId !== id;
     if (!catalog) {
@@ -2111,9 +2237,13 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
       if (!isCurrent()) return;
       catalog = models;
     }
-    const key = JSON.stringify(product.videos.map(video => [video.prompt, video.references.map(index => product.items[index - 1]?.filename)]));
+    const prompts = product.videos.map(video => video.prompt);
+    const referenceKey = JSON.stringify(product.videos.map(video => video.references.map(index => product.items[index - 1]?.filename)));
+    const previous = salesDraftKeys.get(id);
+    const cached = drafts.get(id);
     let draft;
-    if (salesDraftKeys.get(id) !== key) {
+    let promptsChanged = false;
+    if (previous?.referenceKey !== referenceKey || !cached?.videoCards) {
       const filenames = [...new Set(product.videos.flatMap(video => video.references.map(index => product.items[index - 1]?.filename)).filter(Boolean))];
       const files = (await Promise.all(filenames.map(loadImage))).filter(Boolean);
       if (!isCurrent()) return;
@@ -2130,8 +2260,14 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
             .map(entry => ({ ...entry, id: crypto.randomUUID(), url: URL.createObjectURL(entry.file) }))
         }))
       };
-      salesDraftKeys.set(id, key);
+    } else if (prompts.some((prompt, index) => prompt !== previous.prompts[index])) {
+      for (const card of entering ? cached.videoCards : videoCards) {
+        const index = card.salesIndex;
+        if (index !== undefined && prompts[index] !== previous.prompts[index]) card.prompt = prompts[index];
+      }
+      promptsChanged = true;
     }
+    salesDraftKeys.set(id, { referenceKey, prompts });
     const salesJob = {
       projectId: id, kind: 'video', stage: product.stage,
       status: busy ? 'running' : product.status,
@@ -2139,37 +2275,51 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     };
     salesContext = {
       id: product.id, name: product.name, imageProjectId: product.projectId, imageItems: product.items,
-      busy, retry, job: salesJob, settings: sharedSettings()
+      busy, retry, rewritePrompt, job: salesJob, settings: sharedSettings(), savedSettings: product.settings,
+      writingPrompt: product.status === 'queuedVideoPrompts' ? 'Đang chờ lượt viết prompt video…'
+        : product.status === 'writingVideos' ? 'Đang viết prompt video…' : '',
+      canRewrite: Boolean(product.settings && product.completed === 7 && product.videos.length === 3 && !product.items.some(item => item.revision))
     };
     if (entering || draft) {
       await selectProject(id, draft, false);
       if (!isCurrent()) return;
       saveDraft();
-    } else await refreshGallery();
+    } else {
+      if (promptsChanged) {
+        renderVideoCards();
+        saveDraft();
+      }
+      await refreshGallery();
+    }
     if (!isCurrent()) return;
-    updateSalesSettings(sharedSettings());
     job = salesJob;
+    updateSalesSettings(sharedSettings());
     renderJob();
   }
 
   $('flow-form')?.addEventListener('submit', event => event.preventDefault());
-  $('flow-generate').addEventListener('click', async () => {
-    if ($('flow-generate').disabled) return;
-    const config = salesContext?.settings ?? {
+  $('flow-generate').addEventListener('click', () => {
+    if (!$('flow-generate').disabled) generateOnFlow();
+  });
+
+  async function generateOnFlow(selectedCards = videoCards) {
+    if (active() || adding) return;
+    const targetProject = projectId, targetSales = salesContext;
+    const isVideo = $('flow-kind').value === 'video';
+    const cards = isVideo ? selectedCards.filter(card => card.prompt.trim()).map(card => ({ card, number: videoCards.indexOf(card) + 1 })) : [];
+    const config = targetSales?.settings ?? {
       accountId: $('flow-generation-account').value, model: $('flow-model').value,
       aspect: $('flow-aspect').value, duration: $('flow-duration').value, resolution: '720p'
     };
-    starting = true;
+    starting = true; startingProject = { id: targetProject, status: isVideo ? 'generatingVideos' : 'generating' };
     controls();
     message('flow-generation-status', 'Đang chuẩn bị tác vụ Flow…');
     try {
-      const isVideo = $('flow-kind').value === 'video';
       let payload;
       if (isVideo) {
         const items = [];
-        for (const card of videoCards) {
+        for (const { card } of cards) {
           const itemPrompt = card.prompt.trim();
-          if (!itemPrompt) continue;
           let startImage = null, endImage = null, references = [];
           if (card.mode === 'frames') {
             if (card.startImage) startImage = await readFileData(card.startImage.file);
@@ -2181,6 +2331,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
           }
           items.push({
             prompt: itemPrompt,
+            ...(usesApprovedSalesImages(card, targetSales) && { salesIndex: card.salesIndex }),
             mode: card.mode,
             duration: card.duration !== '' ? card.duration : undefined,
             model: card.model || undefined,
@@ -2191,9 +2342,10 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
           });
         }
         payload = {
-          projectId,
+          projectId: targetProject,
           ...config,
           kind: 'video',
+          ...(items.some(item => item.salesIndex !== undefined) && { salesProductId: targetSales.id }),
           items
         };
       } else {
@@ -2201,7 +2353,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
         const activeRefs = getSelectedRefs();
         for (const item of activeRefs) images.push(await readFileData(item.file));
         payload = {
-          projectId,
+          projectId: targetProject,
           accountId: $('flow-generation-account').value,
           kind: 'image',
           model: $('flow-model').value,
@@ -2217,18 +2369,19 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
         body: JSON.stringify(payload)
       });
       job = started.job;
+      if (isVideo) videoSubmission = { id: job.id, cards };
       message('flow-generation-status');
-      starting = false;
+      starting = false; startingProject = null;
       renderJob();
       await onComplete();
-      await watch(job.id);
+      await watch(started.job.id);
     } catch (error) {
       message('flow-generation-status', error.message, true);
     } finally {
-      starting = false;
+      starting = false; startingProject = null;
       controls();
     }
-  });
+  }
 
   $('flow-stop').addEventListener('click', async () => {
     try {
@@ -2727,16 +2880,18 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     }
   });
 
-  $('flow-project-delete')?.addEventListener('click', () => {
-    const id = projectId, name = projects.find(item => item.id === id)?.name || id;
+  function askDeleteProject(id, name) {
+    if (projectBusy(id) || id === 'default') return;
     confirm('Xóa dự án video?', `Xóa “${name}” cùng toàn bộ video và ảnh trên máy? Thao tác không thể hoàn tác trong ứng dụng.`, async () => {
       await api('/api/flow/projects/' + id, { method: 'DELETE' });
-      drafts.delete(id);
       ({ projects } = await api('/api/flow/projects'));
-      renderProjects();
-      await selectProject('default');
-      location.hash = '#/veo3';
+      if (projectId === id) await selectProject('default');
+      else renderProjects();
+      drafts.delete(id);
     });
+  }
+  $('flow-project-delete')?.addEventListener('click', () => {
+    askDeleteProject(projectId, projects.find(item => item.id === projectId)?.name || projectId);
   });
 
   if ($('flow-kind')?.value === 'video') {
@@ -2753,6 +2908,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
 
   return {
     showSales,
+    setProjectActivity(value) { flowProjectActivity = value; updateFlowProjectActions(); },
     updateSalesSettings,
     isShowingSales(id) { return salesContext?.id === id; },
     leaveSales() {
