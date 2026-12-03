@@ -9,7 +9,7 @@ import { parseSession, parseCodexSession, publicSession, SessionStore } from './
 import { phoneUsb } from './phone-usb.js';
 import { PhoneWifi } from './phone-wifi.js';
 import { MODELS, validateBatchInput } from './protocol.js';
-import { validatePrompts } from '../public/compose.js';
+import { isFlowVideoDownloadError, validatePrompts } from '../public/compose.js';
 import { verifySession, withChatGPT } from './chatgpt.js';
 import { ProjectStore } from './projects.js';
 import { ChatBotStore, buildBotPayload, BOT_MODEL } from './bots.js';
@@ -21,6 +21,7 @@ import { FlowMedia, validateFlowInput } from './flow-media.js';
 import { FlowGeneration } from './flow-generation.js';
 import { needsSalesImagePrompts, needsSalesImages, needsSalesVideoScript, ProductWorkflow, queuedSalesPreparation, runningProduct, validateProductInput } from './product-workflow.js';
 import { SalesVideoQueue } from './sales-video-queue.js';
+import { textureReviewNotice } from './sales-texture.js';
 import { formatSalesDialogueForFlow, productScaleRules, SalesGuide, SalesKolImages, validateSalesVideo } from './tiktok-sales.js';
 import { runImageBatch } from './image-jobs.js';
 
@@ -147,7 +148,7 @@ export function createApp(options = {}) {
   const salesGuide = new SalesGuide(directory, bots);
   const salesKolImages = new SalesKolImages(directory);
   const productWorkflow = new ProductWorkflow(directory, {
-    bots, projects, botReply, connect, flowMedia, flowAccounts, flowBrowser,
+    bots, projects, botReply, connect, flowMedia, flowAccounts, flowBrowser, getScriptSession: productScriptSession,
     enqueueVideos: (...args) => salesVideoQueue.enqueue(...args)
   });
   const salesVideoQueue = new SalesVideoQueue(productWorkflow, reserveSalesFlow, () => flowStarting || flowActive || flowBusy.size);
@@ -166,6 +167,7 @@ export function createApp(options = {}) {
   }
   const productReady = flowReady.then(async () => {
     const records = await productWorkflow.list();
+    await productWorkflow.channelTemplates();
     await productWorkflow.recover(records);
     salesVideoQueue.restore(records);
     const waiting = records.filter(queuedSalesPreparation).sort((a, b) => a.preparationOrder - b.preparationOrder);
@@ -208,7 +210,21 @@ export function createApp(options = {}) {
   let active = null, operation = null;
   const controllers = new Set();
   const productWrites = new Set();
+  const uploadingFlowJobs = new Set();
   const projectActivity = { images: new Map(), videos: new Map(), videoEnhancements: new Map() };
+  const videoOperations = [];
+  function queueVideoOperation(projectId, run, progress) {
+    const previous = videoOperations.at(-1)?.done ?? Promise.resolve();
+    const entry = { projectId, running: false, done: null };
+    entry.done = previous.catch(() => {}).then(() => {
+      entry.running = true;
+      progress?.({ stage: 'starting', percent: 0 });
+      return run(progress);
+    }).finally(() => { videoOperations.splice(videoOperations.indexOf(entry), 1); });
+    videoOperations.push(entry);
+    if (videoOperations.length > 1) progress?.({ stage: 'queued', percent: null });
+    return entry.done;
+  }
   const busyProjectMessage = 'Dự án này đang có tác vụ. Hãy chờ hoặc dừng tác vụ của dự án trước khi xóa.';
   function currentProjectActivity() {
     const products = new Map([...productWrites].map(id => [id, 'updating']));
@@ -229,6 +245,11 @@ export function createApp(options = {}) {
     for (const id of projectActivity.videoEnhancements.keys()) {
       if (typeof id === 'string') flowTasks.set(id, 'enhancingVideo');
     }
+    for (const entry of videoOperations) {
+      if (!videoOperations.some(other => other.projectId === entry.projectId && other.running)) {
+        flowTasks.set(entry.projectId, 'queuedVideoEnhancement');
+      }
+    }
     const salesProducts = [
       ...preparationQueue.values(), ...[...salesVideoQueue.entries.values()].map(({ product }) => product),
       productWorkflow.active?.product, productWorkflow.promptActive?.product,
@@ -246,6 +267,14 @@ export function createApp(options = {}) {
   const publicProduct = ({ source, referenceLock, inputHash, rawScript, rawVideoScript, priceVoice, videoQueue, videoPreparation, preparationOrder, ...product }) => ({
     ...product,
     stage: salesVideoQueue.stage(product),
+    items: product.items.map(item => {
+      const warning = [
+        item.warning,
+        item.textureCheck?.filename === item.filename && textureReviewNotice(item.textureCheck),
+        item.handScaleCheck?.filename === item.filename && item.handScaleCheck?.warning
+      ].filter(Boolean).join(' · ');
+      return warning ? { ...item, warning } : item;
+    }),
     ...(product.settings && product.videos && {
       videos: product.videos.map(video => ({ ...video, prompt: formatSalesDialogueForFlow(video.prompt, product.settings.duration) })),
     }),
@@ -558,7 +587,8 @@ export function createApp(options = {}) {
       if (route === '/api/flow/remove-watermark' && request.method === 'POST') {
         const body = await readJSON(request, 1024 * 1024);
         const { projectId = 'default', mediaIds } = body ?? {};
-        return await withProjectFiles(response, [['videos', projectId]], () => sendMediaOperation(request, response, progress => flowMedia.removeWatermarks(projectId, mediaIds, progress)));
+        return await withProjectFiles(response, [['videos', projectId]], () => sendMediaOperation(request, response, progress =>
+          queueVideoOperation(projectId, report => flowMedia.removeWatermarks(projectId, mediaIds, report), progress)));
       }
       if (route === '/api/flow/upscale-video' && request.method === 'POST') {
         const body = await readJSON(request, 1024 * 1024);
@@ -569,12 +599,14 @@ export function createApp(options = {}) {
           saturation: body?.saturation ?? body?.options?.saturation,
           brightness: body?.brightness ?? body?.options?.brightness
         };
-        return await withProjectFiles(response, [['videos', projectId]], () => sendMediaOperation(request, response, progress => flowMedia.upscaleVideos(projectId, mediaIds, options, progress)));
+        return await withProjectFiles(response, [['videos', projectId]], () => sendMediaOperation(request, response, progress =>
+          queueVideoOperation(projectId, report => flowMedia.upscaleVideos(projectId, mediaIds, options, report), progress)));
       }
       if (route === '/api/flow/enhance-video' && request.method === 'POST') {
         const { projectId = 'default', mediaId, options } = await readJSON(request, 4096) ?? {};
         return await withProjectFiles(response, [['videos', projectId], ['videoEnhancements', projectId]], () =>
-          sendMediaOperation(request, response, progress => flowMedia.enhanceVideo(projectId, mediaId, options ?? {}, progress)));
+          sendMediaOperation(request, response, progress =>
+            queueVideoOperation(projectId, report => flowMedia.enhanceVideo(projectId, mediaId, options ?? {}, report), progress)));
       }
       const flowMediaMatch = /^\/api\/flow\/media\/([^/]+)\/([^/]+)$/.exec(route);
       if (flowMediaMatch && request.method === 'GET') {
@@ -646,6 +678,32 @@ export function createApp(options = {}) {
           .map(job => job.id === flowActive?.job.id ? { ...flowActive.job, status: 'running' } : job);
         return send(response, 200, { jobs });
       }
+      const flowVideoUpload = /^\/api\/flow\/jobs\/([0-9a-f-]{36})\/video-upload\/(\d+)$/.exec(route);
+      if (flowVideoUpload && request.method === 'POST') {
+        const [, id, index] = flowVideoUpload;
+        if (uploadingFlowJobs.has(id)) return send(response, 409, { error: 'Tác vụ này đang lưu video.' });
+        uploadingFlowJobs.add(id);
+        try {
+          await flowReady;
+          const job = await flowMedia.job(id), item = job.items[Number(index)];
+          if (job.kind !== 'video' || !job.finishedAt || flowActive?.job.id === id || !isFlowVideoDownloadError(item)) {
+            throw new Error('Chỉ tải lên cho video đang báo lỗi tải từ Flow.');
+          }
+          return await withProjectFiles(response, [['videos', job.projectId]], async () => {
+            const project = await flowMedia.projects.get(job.projectId);
+            if (project.productId && job.automatic === undefined) throw new Error('Mở dự án KOL Review để tải video này lên.');
+            await flowMedia.importVideo(request, project, job, item, async media => {
+              if (job.error === item.error) delete job.error;
+              item.media = [media]; delete item.error;
+              item.status = 'success';
+              job.status = job.items.every(item => item.status === 'success') ? 'success' : 'partial';
+              job.stage = 'Đã lưu video tải lên.';
+              await flowMedia.saveJob(job);
+            });
+            return send(response, 201, { job });
+          });
+        } finally { uploadingFlowJobs.delete(id); }
+      }
       const flowJobMatch = /^\/api\/flow\/jobs\/([0-9a-f-]{36})$/.exec(route);
       if (flowJobMatch && ['GET', 'DELETE'].includes(request.method)) {
         await flowReady;
@@ -704,7 +762,9 @@ export function createApp(options = {}) {
                 controller.signal.throwIfAborted(); current = item; item.status = 'running'; job.stage = `Đang tạo ${input.kind === 'image' ? 'ảnh' : 'video'} ${item.index + 1}/${job.items.length}…`; await flowMedia.saveJob(job);
                 const { result, output } = await generation.generate(input, context, item, controller.signal);
                 if (typeof result.media_id === 'string' && /^[a-z0-9_-]{1,160}$/i.test(result.media_id)) item.operationId = result.media_id;
-                await flowMedia.addResult(result, input, context, item, output); item.status = 'success'; await flowMedia.saveJob(job);
+                await flowMedia.addResult(result, input, context, item, output);
+                item.status = 'success';
+                await flowMedia.saveJob(job);
               }
               job.status = 'success'; job.stage = 'Đã lưu kết quả Flow.';
             } catch (error) {
@@ -715,7 +775,7 @@ export function createApp(options = {}) {
               for (const item of job.items) if (item.status === 'pending') item.status = 'skipped';
             } finally {
               job.finishedAt = new Date().toISOString();
-              if (job.status === 'success') { try { await flowMedia.clearWork(job.id); } catch { job.warning = 'Kết quả đã lưu; chưa dọn được tệp tải tạm của tác vụ.'; } }
+              if (!job.error) { try { await flowMedia.clearWork(job.id); } catch { job.warning = 'Kết quả đã lưu; chưa dọn được tệp tải tạm của tác vụ.'; } }
               await generation.updateCredits(controller.signal);
               try { await flowMedia.saveJob(job); } catch { job.error = (job.error ?? '') + ' Chưa lưu được trạng thái tác vụ vào máy.'; }
               releaseProject();
@@ -838,6 +898,10 @@ export function createApp(options = {}) {
         }));
         return send(response, 200, { products });
       }
+      if (route === '/api/sales/channel-templates' && request.method === 'GET') {
+        await productReady;
+        return send(response, 200, { channels: await productWorkflow.channelTemplates() });
+      }
       if (route === '/api/sales/guide' && request.method === 'GET') return send(response, 200, publicGuide(await salesGuide.get()));
       if (route === '/api/sales/guide' && request.method === 'PUT') return send(response, 200, publicGuide(await salesGuide.save(await readJSON(request, 2 * 1024 * 1024))));
       if (route === '/api/sales/kol-images') {
@@ -857,7 +921,10 @@ export function createApp(options = {}) {
         await productReady;
         const input = validateProductInput(await readJSON(request, 32 * 1024 * 1024));
         const existing = await productWorkflow.existing(input);
-        if (existing && existing.status !== 'draft') return send(response, 200, { product: await productWithCurrentNotice(existing) });
+        if (existing && existing.status !== 'draft') {
+          await productWorkflow.channelTemplates(existing);
+          return send(response, 200, { product: await productWithCurrentNotice(existing) });
+        }
         if (existing && input.settings === undefined) throw new Error('Thêm cài đặt video trước khi bắt đầu tạo từ bản nháp.');
         if (productWrites.has(input.requestId)) return send(response, 409, { error: 'Đang lưu bản nháp này. Hãy thử lại sau khi lưu xong.' });
         if (input.settings !== undefined) {
@@ -890,10 +957,26 @@ export function createApp(options = {}) {
         } catch (error) { botBusyId = null; finishOperation(); throw error; }
         finally { productWrites.delete(input.requestId); }
       }
-      const productMatch = /^\/api\/products\/([0-9a-f-]{36})(?:\/(draft|references|cancel|image-revisions|images|videos|video-prompts|resume)(?:\/(\d+))?)?$/.exec(route);
+      const productMatch = /^\/api\/products\/([0-9a-f-]{36})(?:\/(draft|references|cancel|image-revisions|images|videos|video-prompts|video-upload|resume)(?:\/(\d+))?)?$/.exec(route);
       if (productMatch) {
         await productReady;
         const [, id, action, imageIndex] = productMatch;
+        if (action === 'video-upload' && imageIndex !== undefined && request.method === 'POST') {
+          if (closing || productWrites.has(id) || productHandle(id) || flowActive?.productId === id) {
+            return send(response, 409, { error: 'Bộ KOL Review đang được xử lý.' });
+          }
+          productWrites.add(id);
+          try {
+            const product = await productWorkflow.get(id);
+            if (!product.flowProjectId) throw new Error('Dự án chưa có thư viện video.');
+            return await withProjectFiles(response, [['videos', product.flowProjectId]], async () => {
+              const project = await flowMedia.projects.get(product.flowProjectId);
+              await productWorkflow.importSalesVideo(product, Number(imageIndex), project, request);
+              if (product.status === 'success') salesVideoQueue.remove(id);
+              return send(response, 201, { product: publicProduct(product) });
+            });
+          } finally { productWrites.delete(id); }
+        }
         if (action === 'draft' && imageIndex === undefined && request.method === 'PUT') {
           const input = await readJSON(request, 32 * 1024 * 1024);
           if (productWrites.has(id)) return send(response, 409, { error: 'Bộ này đang được lưu hoặc bắt đầu tạo nội dung. Hãy thử lại sau.' });
@@ -1224,6 +1307,7 @@ export function createApp(options = {}) {
       await flowActive?.done;
       await productWorkflow.active?.done;
       await closingQueue;
+      await Promise.allSettled(videoOperations.map(entry => entry.done));
       await Promise.allSettled([imageDispatch, prompt?.done]);
       await flowBrowser.closeAll();
       await new Promise((resolve, reject) => {

@@ -402,6 +402,7 @@ body.sidebar-collapsed .sidebar{display:none}body.sidebar-collapsed .app-shell{m
 #sales-guide-form{display:grid;gap:8px;margin-top:12px}#sales-guide-form label{margin:0}
 .sales-image-retry{width:max-content;max-width:100%}
 .flow-job-panel .job-items li{display:block}
+.flow-video-upload{display:flex;margin-top:8px}
 .flow-phone-wifi-qr{display:block;width:min(100%,256px);aspect-ratio:1;object-fit:contain;margin:14px auto;border-radius:6px;background:#fff}
 @media(max-width:768px){.sales-navigation{margin:12px 12px 0;padding:0 10px}.sales-tabs a{padding:0 8px;font-size:12px}.sales-page{padding:16px 12px}.sales-panel{padding:12px}#product-form{grid-template-columns:minmax(0,1fr);gap:16px}.sales-workspace-empty{margin:12px}.sales-video-settings{margin:12px 12px 0}}
 @media(max-width:420px){.product-form-row{grid-template-columns:minmax(0,1fr)}}
@@ -416,3 +417,5 @@ body.sidebar-collapsed .sidebar{display:none}body.sidebar-collapsed .app-shell{m
 .app-toast-close{flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border:0;border-radius:4px;background:transparent;color:inherit;opacity:.75;font-size:16px;line-height:1;padding:0}
 .app-toast-close:hover{opacity:1;background:rgba(255,255,255,.1)}
 :root[data-theme=light] .app-toast-close:hover{background:rgba(0,0,0,.08)}
+.prompt-card .retry-prompt{width:23px;height:23px;border:0;background:none}
+.prompt-card .retry-prompt .icon{width:14px;height:14px}

@@ -110,7 +110,13 @@ function renderComposer() {
     label.textContent = salesImages && input.dataset.salesImageIndex !== undefined
       ? `Cảnh ${Number(input.dataset.salesImageIndex) + 1}` : `Prompt ${index + 1}`;
     card.querySelector('.prompt-length').textContent = `${input.value.length.toLocaleString('vi-VN')} / 100.000`;
-    card.querySelector('button').disabled = busy || cards.length === 1;
+    card.querySelector('.remove-prompt').disabled = busy || cards.length === 1;
+    const retry = card.querySelector('.retry-prompt');
+    if (retry) {
+      const scene = salesImages ? sales.product.items[Number(input.dataset.salesImageIndex)] : undefined;
+      retry.hidden = !scene;
+      retry.disabled = !scene?.prompt || busy || salesWorking || sales?.busy || !!scene.revision || (!flowImages && !usable);
+    }
   });
   $('add-prompt').disabled = busy || cards.length >= 50;
   const mismatch = !salesImages && referenceMode === 'one-to-one' && references.length !== count;
@@ -133,7 +139,19 @@ function addPrompt(value = '', focus = true, salesIndex) {
   input.addEventListener('input', renderComposer);
   remove.type = 'button'; remove.className = 'icon-button remove-prompt'; remove.title = 'Bỏ ô prompt này'; remove.setAttribute('aria-label', 'Bỏ ô prompt này'); remove.append(icon('close'));
   remove.addEventListener('click', () => { card.remove(); renderComposer(); });
-  header.append(label, length, remove); card.append(header, input); $('prompt-list').append(card);
+  header.append(label, length);
+  if (salesIndex !== undefined) {
+    const retry = document.createElement('button');
+    const index = Number(salesIndex);
+    retry.type = 'button';
+    retry.className = 'icon-button retry-prompt';
+    retry.title = `Tạo lại cảnh ${index + 1} bằng prompt đã lưu`;
+    retry.setAttribute('aria-label', retry.title);
+    retry.append(icon('refresh'));
+    retry.addEventListener('click', () => sales.retry('images', index));
+    header.append(retry);
+  }
+  header.append(remove); card.append(header, input); $('prompt-list').append(card);
   renderComposer(); if (focus) input.focus();
 }
 $('add-prompt').addEventListener('click', () => addPrompt());
@@ -388,7 +406,8 @@ async function syncSalesWorkspace() {
         return new File([blob], filename, { type: blob.type });
       },
       retry: (index, prompt) => sales.retry('videos', index, prompt),
-      rewritePrompt: index => sales.rewriteVideoPrompt(index)
+      rewritePrompt: index => sales.rewriteVideoPrompt(index),
+      uploadVideo: (index, file) => sales.uploadVideo(index, file)
     });
   }
   if (!isCurrent()) return;

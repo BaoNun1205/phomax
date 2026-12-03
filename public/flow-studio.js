@@ -1,4 +1,4 @@
-import { updateProjectAction, validatePrompts, videoDialogueWordCount } from './compose.js';
+import { isFlowVideoDownloadError, updateProjectAction, validatePrompts, videoDialogueWordCount } from './compose.js';
 import { DEFAULT_UPSCALE_SETTINGS, isCleanedVideo, isUpscaledVideo, UPSCALE_PROFILE } from './upscale-settings.js';
 
 const $ = id => document.getElementById(id);
@@ -46,11 +46,12 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
   const attemptedVideoCards = new Set();
   let videoSubmission = null;
   let salesContext = null;
+  let uploadingVideo = false;
 
   const active = () => starting || polling !== null || job?.status === 'running' || Boolean(salesContext?.busy);
   function flowProjectStatus(id) {
-    if ([...videoEnhancements.values()].includes(id)) return 'enhancingVideo';
     if (flowProjectActivity?.[id]) return flowProjectActivity[id];
+    if ([...videoEnhancements.values()].includes(id)) return 'enhancingVideo';
     if (startingProject?.id === id) return startingProject.status;
     if (job?.projectId === id && job.status === 'running' && (!flowProjectActivity || polling === job.id)) {
       return job.kind === 'image' ? 'generating' : 'generatingVideos';
@@ -1032,7 +1033,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
       ? `Xoay vòng ${available} tài khoản dùng được theo thứ tự từ trên xuống, tiếp tục ở đợt sau. Hồ sơ thiếu credit hoặc chạm hạn mức nghỉ đến giờ làm mới.`
       : 'Mỗi đợt dùng đúng tài khoản đã chọn.';
 
-    const locked = active() || adding;
+    const locked = active() || adding || uploadingVideo;
     const canGenerate = !locked && catalog && model() && accountOK;
     $('flow-generate').disabled = !canGenerate || !valid;
     $('flow-stop').hidden = !active() || Boolean(salesContext && job === salesContext.job);
@@ -1040,6 +1041,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     updateFlowProjectActions();
     $('flow-project-add').hidden = Boolean(salesContext);
     $('flow-project').disabled = Boolean(salesContext);
+    for (const button of $('flow-job-items').querySelectorAll('.flow-video-upload')) button.disabled = locked;
 
     for (const id of ['flow-generation-account', 'flow-kind', 'flow-model', 'flow-aspect', 'flow-duration', 'flow-count', 'flow-mode', 'flow-add-video', 'flow-add-prompt']) {
       if ($(id)) $(id).disabled = active() || adding;
@@ -1773,7 +1775,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
           const data = JSON.parse(line.slice(6));
           if (data.error) throw new Error(data.error);
           if (data.done && Array.isArray(data.media)) return data.media;
-          if (Number.isFinite(data.percent)) onProgress(data);
+          if (Number.isFinite(data.percent) || data.stage === 'queued') onProgress(data);
         }
       }
       throw new Error(`Kết nối kết thúc trước khi xác nhận ${operation} hoàn tất. Hãy tải lại thư viện để kiểm tra kết quả.`);
@@ -1793,6 +1795,10 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
 
     try {
       await streamMediaOperation('/api/flow/upscale-video', { projectId, mediaIds, options: settings }, 'upscale', data => {
+        if (data.stage === 'queued') {
+          message('flow-media-status', 'Đang chờ lượt nâng lên Ultra HD.');
+          return;
+        }
         const vidPrefix = data.totalVideos > 1 ? `[Video ${data.videoIndex}/${data.totalVideos}] ` : '';
         const timeInfo = data.currentSec ? ` (${data.currentSec}s/${data.totalSec}s)` : '';
         message('flow-media-status', `Đang upscale 1080p (Lanczos + CAS) ${vidPrefix}${data.percent}%${timeInfo}…`);
@@ -1819,6 +1825,14 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
         projectId: targetProject, mediaId: item.id, options: getUpscaleSettings()
       }, 'xóa logo và nâng lên Ultra HD', progress => {
         if (projectId !== targetProject) return;
+        if (progress.stage === 'queued') {
+          message('flow-media-status', 'Đang chờ lượt xóa logo và nâng lên Ultra HD.');
+          return;
+        }
+        if (progress.stage === 'starting') {
+          message('flow-media-status', 'Đang chuẩn bị xóa logo và nâng lên Ultra HD…');
+          return;
+        }
         const step = progress.stage === 'logo' ? 'Đang xóa logo' : 'Đang nâng lên Ultra HD 1080p';
         message('flow-media-status', `${step} · ${progress.percent}%`);
       });
@@ -1841,7 +1855,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     progress.hidden = !watermarkJob;
     if (!watermarkJob) return;
     const { mediaIds, videoIndex, percent } = watermarkJob;
-    let status = 'Đang chuẩn bị xóa logo…';
+    let status = watermarkJob.queued ? 'Đang chờ lượt xóa logo.' : 'Đang chuẩn bị xóa logo…';
     if (percent == null) {
       progress.removeAttribute('value');
     } else {
@@ -1860,6 +1874,12 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     let completed = 0;
     try {
       const cleaned = await streamMediaOperation('/api/flow/remove-watermark', { projectId: targetProject, mediaIds }, 'xóa logo', data => {
+        watermarkJob.queued = data.stage === 'queued';
+        if (data.stage === 'queued' || data.stage === 'starting') {
+          watermarkJob.percent = null;
+          renderWatermarkProgress();
+          return;
+        }
         watermarkJob.videoIndex = data.videoIndex;
         watermarkJob.percent = data.percent;
         if (data.percent === 100) {
@@ -2148,6 +2168,27 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     updateSelectionUI();
   }
 
+  async function uploadFailedVideo(file, current, index, salesUpload) {
+    if (!file || uploadingVideo || active() || job !== current || projectId !== current.projectId) return;
+    uploadingVideo = true;
+    controls();
+    message('flow-generation-status', `Đang lưu ${file.name}…`);
+    try {
+      if (salesUpload) await salesUpload(index, file);
+      else {
+        const { job: updated } = await api(`/api/flow/jobs/${current.id}/video-upload/${index}`, {
+          method: 'POST', body: file, headers: { 'Content-Type': 'video/mp4' }
+        });
+        if (job === current) { job = updated; renderJob(); }
+        if (projectId === current.projectId) await refreshGallery();
+        await onVideoComplete(current.projectId);
+      }
+      if (projectId === current.projectId) message('flow-generation-status', 'Đã lưu video tải lên.');
+    } catch (error) {
+      if (projectId === current.projectId) message('flow-generation-status', error.message, true);
+    } finally { uploadingVideo = false; controls(); }
+  }
+
   function renderJob() {
     $('flow-job-panel').hidden = !job || job.projectId !== projectId;
     if (!job) return;
@@ -2166,6 +2207,22 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
         const reason = attempt.status === 'error' ? attempt.error || attempt.kind : '';
         detail.textContent = `${attempt.accountName}${email}: ${labels[attempt.status] || attempt.status}${reason ? ' · ' + reason : ''}`;
         li.append(detail);
+      }
+      if (job.kind === 'video' && isFlowVideoDownloadError(item)) {
+        const current = job, salesUpload = job === salesContext?.job ? salesContext.uploadVideo : undefined;
+        const picker = document.createElement('input');
+        picker.type = 'file'; picker.accept = '.mp4,video/mp4'; picker.hidden = true;
+        const button = document.createElement('button');
+        button.type = 'button'; button.className = 'button secondary flow-video-upload';
+        button.textContent = 'Tải video lên';
+        button.setAttribute('aria-label', `Tải video ${videoNumber(item)} lên`);
+        button.addEventListener('click', () => picker.click());
+        picker.addEventListener('change', () => {
+          const [file] = picker.files;
+          picker.value = '';
+          uploadFailedVideo(file, current, item.index, salesUpload);
+        });
+        li.append(picker, button);
       }
       return li;
     }));
@@ -2229,7 +2286,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     controls();
   }
 
-  async function showSales(product, { isCurrent, busy, sharedSettings, loadImage, retry, rewritePrompt }) {
+  async function showSales(product, { isCurrent, busy, sharedSettings, loadImage, retry, rewritePrompt, uploadVideo }) {
     const id = product.flowProjectId;
     const entering = salesContext?.id !== product.id || projectId !== id;
     if (!catalog) {
@@ -2275,7 +2332,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
     };
     salesContext = {
       id: product.id, name: product.name, imageProjectId: product.projectId, imageItems: product.items,
-      busy, retry, rewritePrompt, job: salesJob, settings: sharedSettings(), savedSettings: product.settings,
+      busy, retry, rewritePrompt, uploadVideo, job: salesJob, settings: sharedSettings(), savedSettings: product.settings,
       writingPrompt: product.status === 'queuedVideoPrompts' ? 'Đang chờ lượt viết prompt video…'
         : product.status === 'writingVideos' ? 'Đang viết prompt video…' : '',
       canRewrite: Boolean(product.settings && product.completed === 7 && product.videos.length === 3 && !product.items.some(item => item.revision))
@@ -2303,7 +2360,7 @@ export function initFlowStudio({ api, readFileData, onComplete = async () => { }
   });
 
   async function generateOnFlow(selectedCards = videoCards) {
-    if (active() || adding) return;
+    if (active() || adding || uploadingVideo) return;
     const targetProject = projectId, targetSales = salesContext;
     const isVideo = $('flow-kind').value === 'video';
     const cards = isVideo ? selectedCards.filter(card => card.prompt.trim()).map(card => ({ card, number: videoCards.indexOf(card) + 1 })) : [];

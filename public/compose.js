@@ -6,6 +6,11 @@ export function validatePrompts(prompts) {
   return prompts;
 }
 
+export function isFlowVideoDownloadError(item) {
+  return item?.status === 'error' && (item.attempts?.at(-1)?.kind === 'MediaDownloadError' ||
+    /\(MediaDownloadError, mã 6\)/u.test(item.error ?? ''));
+}
+
 const projectTasks = {
   writing: ['terminal', 'Đang viết prompt ảnh'],
   writingVideos: ['terminal', 'Đang viết prompt video'],
@@ -18,6 +23,7 @@ const projectTasks = {
   imageWork: ['image', 'Đang xử lý ảnh'],
   videoWork: ['video', 'Đang xử lý tệp Flow'],
   enhancingVideo: ['video-enhance', 'Đang xóa logo và nâng lên Ultra HD'],
+  queuedVideoEnhancement: ['video-enhance', 'Chờ lượt xóa logo và nâng lên Ultra HD'],
   updating: ['terminal', 'Đang cập nhật dự án'],
   deleting: ['terminal', 'Đang xóa dự án']
 };

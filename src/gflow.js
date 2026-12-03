@@ -24,6 +24,7 @@ function failure(result, exitCode, login) {
     : kind === 'VideoPreparationTimeoutError' ? 'Tài khoản này hết thời gian chuẩn bị video trước khi gửi yêu cầu tạo.'
     : kind === 'UiSelectorDriftError' ? 'Flow chưa hiển thị đúng các nút điều khiển cần thiết cho thao tác tạo video hoặc ảnh.'
     : kind === 'FlowAppError' ? 'Google Flow gặp lỗi khi tải giao diện tác vụ.'
+    : kind === 'MediaDownloadError' ? 'Phomax chưa tải được clip từ Flow. Hãy lấy clip trong dự án Flow rồi dùng nút Tải video lên.'
     : /Timeout/.test(kind) ? 'Chưa nhận được kết quả hoàn tất từ Flow. Yêu cầu có thể vẫn đang xử lý; ứng dụng không tự gửi lại.'
     : 'Flow chưa hoàn tất tác vụ. Kiểm tra model, chế độ và phiên tài khoản đã chọn.';
   const error = new Error(`${message} (${kind}, mã ${exitCode})`);

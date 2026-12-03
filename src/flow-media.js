@@ -82,6 +82,13 @@ function videoOrigin(metadata) {
   };
 }
 
+export function restoreReviewedVideo(item) {
+  if (item.status !== 'review' || !(Array.isArray(item.media) ? item.media.length : item.media?.id)) return false;
+  item.status = 'success';
+  delete item.warning;
+  return true;
+}
+
 const processedPromptPrefix = /^(?:\[(?:1080p|Đã xóa logo)\]\s*)+/u;
 function originalVideoPrompt(item) {
   return typeof item.prompt === 'string' ? item.prompt.replace(processedPromptPrefix, '') : '';
@@ -143,7 +150,7 @@ export function completedSalesVideoCount(product, media) {
   const origins = media.flatMap(item => Array.isArray(item.mergedSources) ? item.mergedSources : [videoOrigin(item)]);
   const finishedSources = new Set();
   for (const video of product.videos) {
-    let newestId = video.status === 'success' ? video.media?.id : undefined;
+    let newestId = ['success', 'review'].includes(video.status) ? video.media?.id : undefined;
     let newestAt = newestId ? video.media.createdAt ?? '' : '';
     const files = video.references?.map(index => product.items[index - 1]?.filename);
     for (const origin of origins) {
@@ -288,7 +295,16 @@ export class FlowMedia {
   saveAutoAccountCursor({ id, createdAt }) { return atomicJSON(this.autoAccountCursorFile, { id, createdAt }); }
   jobFile(id) { if (!uuid.test(id)) throw new Error('Mã tác vụ Flow không hợp lệ.'); return path.join(this.root, 'jobs', id + '.json'); }
   async saveJob(job) { await atomicJSON(this.jobFile(job.id), job); }
-  async job(id) { return JSON.parse(await readFile(this.jobFile(id), 'utf8')); }
+  async job(id) {
+    const job = JSON.parse(await readFile(this.jobFile(id), 'utf8'));
+    if (job.kind === 'video') {
+      const restored = job.items.filter(restoreReviewedVideo);
+      if (restored.length && job.status === 'partial' && !job.error && job.items.every(item => item.status === 'success')) {
+        job.status = 'success';
+      }
+    }
+    return job;
+  }
   async jobs() {
     const files = await readdir(path.join(this.root, 'jobs')).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
     const jobs = await Promise.all(files.filter(file => uuid.test(file.slice(0, -5)) && file.endsWith('.json')).map(file =>
@@ -428,10 +444,34 @@ export class FlowMedia {
       const entry = { id, filename, projectId: context.project.id, accountId: item.accountId ?? context.job.accountId, jobId: context.job.id, kind: input.kind, model: item.model ?? input.model, prompt: item.prompt, bytes: size, createdAt: new Date().toISOString(), ...(item.duration !== undefined ? { duration: Number(item.duration) } : input.duration !== undefined ? { duration: Number(input.duration) } : {}) };
       if (item.salesVideoIndex) Object.assign(entry, { salesVideoIndex: item.salesVideoIndex, salesReferenceFiles: item.salesReferenceFiles });
       if (warning) item.warning = warning;
-      await atomicJSON(path.join(directory, id + '.json'), entry); media.push(entry);
+      try { await atomicJSON(path.join(directory, id + '.json'), entry); }
+      catch (error) { await rm(target, { force: true }).catch(() => {}); throw error; }
+      media.push(entry);
       if (entry.kind === 'video') this.galleryRevision++;
     }
     return media;
+  }
+  async importVideo(request, project, job, item, save) {
+    const maximum = 512 * 1024 * 1024;
+    if (request.headers['content-type'] !== 'video/mp4') throw new Error('Hãy chọn video MP4 đã tải từ Flow.');
+    if (Number(request.headers['content-length']) > maximum) throw new Error('Video vượt giới hạn 512 MB.');
+    await mkdir(project.directory, { recursive: true });
+    const file = path.join(project.directory, `${randomUUID()}.upload`);
+    try {
+      const handle = await open(file, 'wx', 0o600);
+      try {
+        let size = 0;
+        for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+          size += chunk.length;
+          if (size > maximum) throw new Error('Video vượt giới hạn 512 MB.');
+          await handle.writeFile(chunk);
+        }
+      } finally { await handle.close(); }
+      const [media] = await this.addResult({ local_path: file }, job, { project, job }, { ...item, media: [] }, project.directory);
+      try { await save(media); }
+      catch (error) { await this.remove(project.id, media.id).catch(() => {}); throw error; }
+      return media;
+    } finally { await rm(file, { force: true }).catch(() => {}); }
   }
   async list(projectId) {
     const project = await this.projects.get(projectId), names = await readdir(project.directory).catch(error => { if (error.code === 'ENOENT') return []; throw error; });

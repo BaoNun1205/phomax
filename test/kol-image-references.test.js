@@ -12,7 +12,7 @@ import { ProductWorkflow } from '../src/product-workflow.js';
 import { ProjectStore } from '../src/projects.js';
 import { validateBatchInput } from '../src/protocol.js';
 import { createApp } from '../src/server.js';
-import { bindImagePrompt } from '../src/tiktok-sales.js';
+import { bindImagePrompt, withSalesVideoScale } from '../src/tiktok-sales.js';
 import { readVisualFilter } from '../src/sales-visual-filter.js';
 
 const scenePrompt = (references, content = 'Nhân vật') =>
@@ -70,7 +70,7 @@ test('image prompts use capacity on its own and alongside dimensions and hand re
     name: 'Serum 10ml và 120 ml', description: 'Chai 10 ml cao 6 cm.', settings: { aspect: '9:16' },
     references: [1, 2, 3, 4, 5].map(id => ({ id }))
   };
-  const profile = imageProfile([[1], [4]], [1, 2]);
+  const profile = imageProfile([[1, 2], [4]], [1, 2]);
   profile.variants[0].scales = [
     { kind: 'description', axis: 'chiều cao toàn bộ', value: '6 cm' },
     { kind: 'hand', reference: 2, axis: 'width', relativeTo: 'indexWidth', ratio: 1 },
@@ -84,14 +84,60 @@ test('image prompts use capacity on its own and alongside dimensions and hand re
   ];
   const { scenes } = readVisualFilter(JSON.stringify(profile), product, [1, 2], false);
   product.items = scenes.map(scene => ({
-    index: scene.index, prompt: scenePrompt(`ẢNH ${scene.primary}.`), visualScale: scene.scale, visualPlan: scene
+    index: scene.index, prompt: scenePrompt(`ẢNH ${scene.references.join(' và ẢNH ')}.`), visualScale: scene.scale, visualPlan: scene
   }));
   const workflow = new ProductWorkflow('', {});
   workflow.readReference = async () => ({ dataUrl: `data:image/png;base64,${pixelImage(1).toString('base64')}` });
   const [{ prompt: combined }, { prompt: capacityOnly }] = await workflow.prepareImageInputs(product, product.items);
   assert.match(combined, /chiều cao toàn bộ 6 cm.*bề ngang ngón trỏ.*dung tích 10ml/iu);
+  assert.match(combined, /Mốc tỷ lệ tay lấy từ ẢNH 2.*làm chuẩn cho cả cảnh/u);
+  assert.doesNotMatch(combined, /ảnh chính để giữ đúng biến thể và tỷ lệ/u);
   assert.match(capacityOnly, /dung tích 0,1 L.*hình dáng bao bì.*ước lượng/iu);
   assert.doesNotMatch(capacityOnly, /6 cm|20 ml|30 ml|50 g/u);
+});
+
+test('an unmeasured keychain keeps the original hand ratio, and an oversized reference blocks only its video', async () => {
+  const product = {
+    name: 'Móc khóa', description: 'Thân vuông và vòng xích.', settings: { aspect: '9:16' },
+    flowProjectId: 'project', references: [{ id: 'original' }, { id: 'other' }], items: [
+      { index: 1, filename: 'one.png', referenceIds: ['original'] },
+      { index: 2, filename: 'two.png', referenceIds: ['original'] }
+    ]
+  };
+  const scale = { kind: 'hand', reference: 1, axis: 'length', relativeTo: 'palmLength', ratio: 0.6, part: 'thân móc khóa' };
+  const response = { name: product.name, scenes: [1, 2].map(index => ({
+    index, state: 'Nằm trên tay', handScaleCheck: {
+      held: true,
+      scales: [scale, { ...scale, reference: 2 }], observed: { scaleIndex: 1, ratio: index === 1 ? 0.65 : 0.95 }
+    }
+  })) };
+  const { scenes } = readVisualFilter(JSON.stringify(response), product, [1, 2], true);
+  assert.equal(scenes[0].handScaleCheck.warning, undefined);
+  assert.equal(scenes[1].handScaleCheck.scales.length, 1);
+  assert.match(scenes[1].handScaleCheck.warning, /thân móc khóa xấp xỉ 0\.6 lần chiều dài lòng bàn tay/u);
+  response.scenes[1].handScaleCheck.scales.reverse();
+  assert.equal(readVisualFilter(JSON.stringify(response), product, [1, 2], true).scenes[1].handScaleCheck.warning, undefined);
+  for (const [index, item] of product.items.entries()) {
+    item.handScaleCheck = { ...scenes[index].handScaleCheck, filename: item.filename };
+    item.textureCheck = { status: 'hidden', filename: item.filename };
+    item.prompt = scenePrompt('ẢNH 1.');
+  }
+  const sent = [];
+  product.videos = product.items.map(item => ({
+    index: item.index, references: [item.index], referenceFiles: [item.filename], status: 'pending', prompt: 'Quay cận.'
+  }));
+  const workflow = new ProductWorkflow('', { enqueueVideos: (_product, _signal, index) => sent.push(index) });
+  workflow.readReference = async () => ({ dataUrl: `data:image/png;base64,${pixelImage(1).toString('base64')}` });
+  const [image] = await workflow.prepareImageInputs(product, [product.items[0]]);
+  assert.match(image.prompt, /thân móc khóa xấp xỉ 0\.6 lần chiều dài lòng bàn tay/iu);
+  assert.match(image.prompt, /Mốc tỷ lệ tay lấy từ ẢNH 1/u);
+  const video = withSalesVideoScale(product.videos[0].prompt, product, [1]);
+  assert.match(video, /ẢNH 1 \(KOL\) là mốc kích thước.*thân móc khóa xấp xỉ 0\.6 lần chiều dài lòng bàn tay/u);
+  assert.equal(withSalesVideoScale(video, product, [1]), video);
+  const signal = new AbortController().signal;
+  await assert.rejects(workflow.prepareVideos(product, {}, signal, 1), /Ảnh 2.*phóng to/u);
+  await workflow.prepareVideos(product, {}, signal, 0);
+  assert.deepEqual(sent, [0]);
 });
 
 test('image placement has physical support independent of how the source was held', () => {
@@ -343,6 +389,7 @@ test('automatic, manual and retry requests attach the same files and number them
           name: 'Kềm bấm móng', facts: 'Dùng để cắt móng.',
           scenes: Array.from({ length: 7 }, (_, index) => ({
             index: index + 1, state: states[index] ?? '',
+            handScaleCheck: { held: index === 0 || (index === 1 && photos[6] === urls[4]) },
             contact: index === 0 ? 'ngón cái và ngón trỏ giữ phần đuôi' : '',
             action: index === 0 ? 'Xoay nhẹ cổ tay' : 'Nhấc sản phẩm lên khỏi bàn'
           }))
@@ -873,6 +920,63 @@ test('automatic, manual and retry requests attach the same files and number them
       assert.equal(reviewed.completed, 7);
       assert.deepEqual(reviewed.videos, []);
     }
+  });
+
+  await t.test('a billed Flow download failure can be filled by uploading the clip', async () => {
+    const current = await workflow.get(id);
+    const accountId = account.id;
+    const clip = Buffer.from('0000ftyp0000manual-video');
+    const failDownload = () => flowFailures.push([accountId, Object.assign(new Error('MediaDownloadError'), {
+      kind: 'MediaDownloadError', charged: 'yes', operationId: 'billed-clip'
+    })]);
+    const upload = async (route, expected, body = clip) => {
+      const response = await fetch(origin + route, {
+        method: 'POST', headers: { 'X-Studio-Session': capability, 'Content-Type': 'video/mp4' }, body
+      });
+      const result = await response.json();
+      assert.equal(response.status, expected, JSON.stringify(result));
+      return result;
+    };
+    current.status = 'partial';
+    for (const video of current.videos) { video.status = 'skipped'; delete video.media; }
+    await workflow.save(current);
+    failDownload();
+    await api(`${productRoute}/videos/0`, { accountId });
+    const failed = await wait(() => workflow.get(id), value => value.videos[0].status === 'error');
+    await wait(() => api('/api/status'), value => !value.busy);
+    delete failed.videos[0].flowJobId; // Existing projects stored the last job ID only on the product.
+    await workflow.save(failed);
+    await upload(`${productRoute}/video-upload/1`, 400);
+    await upload(`${productRoute}/video-upload/0`, 400, Buffer.from('not-an-mp4-download'));
+    const previousCalls = flowPrompts.length;
+    const { product: recovered } = await upload(`${productRoute}/video-upload/0`, 201);
+    assert.deepEqual(recovered.videos.map(video => video.status), ['success', 'skipped', 'skipped']);
+    assert.equal(recovered.error, undefined);
+    const result = recovered.videos[0].media;
+    assert.equal(result.salesVideoIndex, 1);
+    assert.equal(result.accountId, accountId);
+    assert.deepEqual(result.salesReferenceFiles, failed.videos[0].referenceFiles);
+    const media = await new FlowMedia(directory).get(recovered.flowProjectId, result.id);
+    assert.deepEqual(await readFile(media.file), clip);
+    assert.equal((await workflow.get(id)).videos[0].media.id, result.id);
+    assert.equal(flowPrompts.length, previousCalls);
+    await upload(`${productRoute}/video-upload/0`, 400);
+
+    failDownload();
+    const { job } = await api('/api/flow/jobs', {
+      ...settings, accountId, kind: 'video', items: [{ mode: 'text', prompt: 'Video đã tạo trên Flow' }]
+    });
+    await wait(async () => (await api(`/api/flow/jobs/${job.id}`)).job, value => value.finishedAt);
+    const { job: uploaded } = await upload(`/api/flow/jobs/${job.id}/video-upload/0`, 201);
+    assert.equal(uploaded.status, 'success');
+    assert.equal(uploaded.items[0].status, 'success');
+    assert.equal(uploaded.items[0].attempts[0].charged, 'yes');
+    assert.equal(flowPrompts.length, previousCalls);
+
+    await api(`${productRoute}/resume`, { accountId });
+    const completed = await wait(() => workflow.get(id), value => value.status === 'success');
+    assert.equal(completed.videos[0].media.id, result.id);
+    assert.equal(flowPrompts.length - previousCalls, 2);
   });
 });
 

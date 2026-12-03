@@ -337,11 +337,18 @@ export function initTikTokSales({ api, readFileData, loadReferenceFiles, icon, o
 
   async function action(suffix, body) {
     if (submitting || active(product)) return;
+    const videoUpload = body instanceof File;
     submitting = true; controls();
     try {
-      const { product: next } = await api(`/api/products/${product.id}${suffix}`, { method: 'POST', body: JSON.stringify(body) });
-      render(next); watch(next.id);
-    } catch (error) { status(error.message, true); }
+      const options = videoUpload ? { body, headers: { 'Content-Type': 'video/mp4' } } : { body: JSON.stringify(body) };
+      const { product: next } = await api(`/api/products/${product.id}${suffix}`, { method: 'POST', ...options });
+      render(next);
+      if (videoUpload) await loadHistory();
+      else watch(next.id);
+    } catch (error) {
+      status(error.message, true);
+      if (videoUpload) throw error;
+    }
     finally { submitting = false; controls(); onProductChange(); }
   }
 
@@ -527,15 +534,13 @@ export function initTikTokSales({ api, readFileData, loadReferenceFiles, icon, o
       onProductChange();
     } finally { opening = false; controls(); }
   }
-  async function nextChannelTemplate(channelId, excludeId) {
-    const [products] = await Promise.all([
-      loadHistory(),
+  async function nextChannelTemplate(channelId) {
+    const [{ channels }] = await Promise.all([
+      api('/api/sales/channel-templates'),
       guide ? Promise.resolve() : api('/api/sales/guide').then(setGuide)
     ]);
     const templates = guide.templates.map(template => template.index);
-    const previous = products.find(item => item.id !== excludeId && (item.channelId ?? defaultSalesChannel) === channelId);
-    const saved = previous && (await api('/api/products/' + previous.id)).product;
-    const previousTemplate = saved?.template?.index ?? saved?.templateIndex;
+    const previousTemplate = channels[channelId]?.templateIndex;
     return templates[templates.indexOf(previousTemplate) + 1] ?? templates[0];
   }
   $('product-new').addEventListener('click', () => newProduct().catch(error => status(error.message, true)));
@@ -546,7 +551,7 @@ export function initTikTokSales({ api, readFileData, loadReferenceFiles, icon, o
     status('Đang chọn mẫu mới nhất của kênh…');
     try {
       await draft?.pending;
-      const nextTemplate = await nextChannelTemplate(channelId, draft?.id);
+      const nextTemplate = await nextChannelTemplate(channelId);
       if (nextTemplate !== undefined) selectOption('product-template', String(nextTemplate));
       selectedChannel = channelId;
       scheduleDraftSave();
@@ -819,6 +824,9 @@ export function initTikTokSales({ api, readFileData, loadReferenceFiles, icon, o
     },
     rewriteVideoPrompt(index) {
       return action(`/video-prompts/${index + 1}`, {});
+    },
+    uploadVideo(index, file) {
+      return action(`/video-upload/${index}`, file);
     },
     async refreshAfterVideo(projectId) {
       const previous = product;

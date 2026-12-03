@@ -3,7 +3,7 @@ import test from 'node:test';
 import { completeSalesVideoScript, formatSalesDialogueForFlow, formatSalesVideoPrompt, parseSalesVideos, refreshSavedSalesVideoPrompts, salesPayload } from '../src/tiktok-sales.js';
 
 const oldEffect = 'Nắng nhẹ chiếu lên bề mặt sản phẩm.';
-const voiceText = 'Giọng nữ tiếng Việt sáng, cao vừa, lên xuống rõ theo cụm ý.';
+const voiceText = 'Giọng nữ tiếng Việt sáng, miền Bắc, cao vừa, lên xuống rõ theo cụm ý.';
 const featureSlots = ['Thân bằng nhựa trong để nhìn lượng nước', 'tay cầm có gờ chống trượt', 'miệng bình đủ rộng để dễ rửa',
   'đáy phẳng để đặt trên bàn', 'nắp có vòng đệm kín', 'việc đựng nước uống trong bữa ăn hằng ngày của gia đình'];
 const featureDialogue = `${featureSlots.slice(0, 4).join(', ')}. Thêm ${featureSlots[4]}, dùng cho ${featureSlots[5]}.`;
@@ -48,6 +48,7 @@ test('the video writer asks for visible VFX and both cutaways keep their directi
 test('video prompts lock dimensions, hand ratios and capacities to the correct reference images', () => {
   const measured = (...scales) => ({ visualPlan: { variant: { scales: scales.map(([kind, text]) => ({ kind, text })) } } });
   const original = measured(['description', 'kích thước toàn bộ 12x13cm']);
+  original.visualPlan.placement = { mode: 'grip' };
   const review = { ...product, items: [
     original, original, original,
     measured(['image', 'kích thước toàn bộ 15x20cm'], ['hand', 'bề ngang xấp xỉ một ngón trỏ'], ['capacity', 'dung tích 100 ml']),
@@ -56,7 +57,7 @@ test('video prompts lock dimensions, hand ratios and capacities to the correct r
     measured(['capacity', 'dung tích 10 ml'])
   ] };
   const prompts = parseSalesVideos(script(oldEffect), review).map(prompt => formatSalesDialogueForFlow(prompt, 10));
-  assert.match(prompts[0], /^Khóa tỷ lệ: Giữ nguyên kích thước 12x13cm của sản phẩm,.*Mỗi shot chỉ dùng ảnh đã gán/mu);
+  assert.match(prompts[0], /^Khóa tỷ lệ: Giữ nguyên kích thước 12x13cm của sản phẩm theo.*Mỗi shot chỉ dùng ảnh đã gán/mu);
   assert.match(prompts[1], /^Khóa tỷ lệ:.*ẢNH 1 giữ đúng kích thước toàn bộ 12x13cm\. ẢNH 2 giữ đúng kích thước toàn bộ 15x20cm\./mu);
   assert.match(prompts[1], /ẢNH 2 đối chiếu tỷ lệ theo bề ngang xấp xỉ một ngón trỏ, dung tích 100 ml\./u);
   assert.match(prompts[1], /ẢNH 3 đối chiếu tỷ lệ theo chiều dài xấp xỉ một lòng bàn tay/u);
@@ -67,8 +68,58 @@ test('video prompts lock dimensions, hand ratios and capacities to the correct r
   review.items[3] = original;
   refreshSavedSalesVideoPrompts(review);
   assert.doesNotMatch(review.videos[0].prompt, /15x20cm|100 ml|một ngón trỏ|hình dáng bao bì/u);
-  assert.match(review.videos[0].prompt, /ẢNH 2 giữ đúng kích thước toàn bộ 12x13cm/u);
+  assert.match(review.videos[0].prompt, /ẢNH 1 giữ đúng kích thước toàn bộ 12x13cm/u);
+  assert.match(review.videos[0].prompt, /ở ẢNH 1 làm chuẩn cho cảnh dùng ẢNH 2 và ẢNH 3/u);
   assert.match(review.videos[0].prompt, /ẢNH 3 đối chiếu tỷ lệ theo chiều dài xấp xỉ một lòng bàn tay/u);
+});
+
+test('saved cutaways follow the KOL hand scale for the same variant', () => {
+  const small = { visualPlan: { placement: { mode: 'grip' }, variant: { label: 'Chai nhỏ', scales: [{ kind: 'hand', text: 'bề ngang xấp xỉ hai ngón tay' }] } } };
+  const large = { visualPlan: { variant: { label: 'Chai lớn', scales: [] } } };
+  const review = { ...product, items: [small, small, large] };
+  const [prompt] = parseSalesVideos(script(oldEffect), review);
+  const legacy = prompt.replace(/^Khóa tỷ lệ: .*$/mu,
+    'Khóa tỷ lệ: Giữ nguyên kích thước, màu sắc và cấu tạo sản phẩm theo từng ảnh gốc; không phóng to, thu nhỏ hay tự vẽ lại sản phẩm.')
+    .replace('Cắt thẳng sang bố cục ẢNH 2, giữ màu sắc và cấu tạo sản phẩm theo ảnh.',
+      'Cắt thẳng sang đúng ẢNH 2 làm khung đầu, giữ nguyên sản phẩm theo ảnh.');
+  review.videos = [{ index: 1, prompt: legacy }];
+  refreshSavedSalesVideoPrompts(review);
+  const updated = review.videos[0].prompt;
+  assert.match(updated, /ở ẢNH 1 làm chuẩn cho cảnh dùng ẢNH 2\./u);
+  assert.match(updated, /ẢNH 1 đối chiếu tỷ lệ theo bề ngang xấp xỉ hai ngón tay/u);
+  assert.equal(updated.match(/xấp xỉ hai ngón tay/gu)?.length, 1);
+  assert.match(updated, /Cắt thẳng sang bố cục ẢNH 2/u);
+  assert.doesNotMatch(updated, /theo từng ảnh gốc|sang đúng ẢNH 2 làm khung đầu/u);
+  refreshSavedSalesVideoPrompts(review);
+  assert.equal(review.videos[0].prompt, updated);
+
+  review.items = [{}, {}, {}];
+  assert.match(parseSalesVideos(script(oldEffect), review)[0], /trong ẢNH 1 làm chuẩn cho cảnh dùng ẢNH 2 và ẢNH 3/u);
+});
+
+test('a visible hand in a cutaway provides the scale when the KOL is not holding the product', () => {
+  const onTable = { variant: { label: 'Chai xanh', scales: [
+    { kind: 'description', text: 'chiều cao 6 cm' },
+    { kind: 'hand', text: 'bề ngang xấp xỉ hai ngón tay' },
+    { kind: 'capacity', text: 'dung tích 10 ml' }
+  ] }, placement: { mode: 'surface' } };
+  const review = { ...product, items: [
+    { filename: 'kol.png', visualPlan: { ...onTable, placement: { mode: 'grip' } }, handScaleCheck: { filename: 'kol.png', held: false } },
+    { filename: 'hand.png', visualPlan: onTable, handScaleCheck: { filename: 'hand.png', held: true } },
+    { visualPlan: onTable }
+  ] };
+  const [prompt] = parseSalesVideos(script(oldEffect), review);
+  assert.match(prompt, /ẢNH 2 là mốc kích thước.*ở ẢNH 2 làm chuẩn cho cảnh dùng ẢNH 1 và ẢNH 3/u);
+  assert.doesNotMatch(prompt, /ẢNH 1 \(KOL\) là mốc kích thước/u);
+  review.items[1].handScaleCheck.filename = 'old.png';
+  review.videos = [{ index: 1, prompt: prompt.replace(/(Đổi trạng thái chỉ tại điểm cắt sang ảnh tiếp theo\.)/u,
+    'Nếu các khung video thiếu mốc tay rõ, dùng tỷ lệ tay lấy từ ảnh sản phẩm gốc làm chuẩn khi có. $1') +
+    '\n\nKhóa kích thước sản phẩm: Bề ngang xấp xỉ hai ngón tay. Nếu ảnh dựng gợi kích thước khác nhau, lấy kết luận từ ảnh gốc làm chuẩn chung.' }];
+  refreshSavedSalesVideoPrompts(review);
+  const updated = review.videos[0].prompt;
+  assert.match(updated, /ẢNH 1 \(KOL\) là mốc kích thước.*trong ẢNH 1 làm chuẩn cho cảnh dùng ẢNH 2 và ẢNH 3/u);
+  assert.match(updated, /chiều cao 6 cm/u);
+  assert.doesNotMatch(updated, /hai ngón tay|hình dáng bao bì|tỷ lệ tay lấy từ ảnh sản phẩm gốc|lấy kết luận từ ảnh gốc/u);
 });
 
 test('Video 1 repairs missing or invalid dialogue slots without rewriting the footage', async () => {
@@ -157,6 +208,7 @@ test('the outgoing Flow prompt keeps one transcript and asks for natural deliver
     assert.doesNotMatch(sent, /KOL nói:|thuyết minh ngoài hình:|Shot này không có lời thoại\./u);
     assert.equal(formatSalesDialogueForFlow(sent), sent);
     assert.equal(formatSalesDialogueForFlow(sent, 10), sent);
+    assert.equal(formatSalesDialogueForFlow(sent.replace('sáng, miền Bắc,', 'sáng,'), 10), sent);
     const longer = formatSalesDialogueForFlow(sent, 12);
     assert.match(longer, /^Nhịp lời thoại — Nói tự nhiên/mu);
     assert.match(longer, /^4\. \[8\.4-12s\]/mu);

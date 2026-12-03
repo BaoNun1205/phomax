@@ -15,7 +15,9 @@ function watermarkRemoverScript() {
 }
 
 export async function cleanWatermarkImage(input, output) {
-  const { stdout } = await run(process.execPath, [watermarkRemoverScript(), 'remove', input, '--output', output, '--json'], {
+  const args = [watermarkRemoverScript(), 'remove', input, '--output', output, '--json'];
+  if (!process.env.GWR_CLI_PATH) args.push('--flow-image');
+  const { stdout } = await run(process.execPath, args, {
     windowsHide: true, timeout: 120_000, maxBuffer: 2 * 1024 * 1024
   });
   const report = JSON.parse(stdout);

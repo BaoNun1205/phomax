@@ -4,8 +4,72 @@ import { mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { once } from 'node:events';
 import { completedSalesVideoCount, FlowMedia } from '../src/flow-media.js';
 import { isCleanedVideo, isUpscaledVideo } from '../public/upscale-settings.js';
+import { createApp } from '../src/server.js';
+
+test('video processing waits across projects and continues after a failed operation', async t => {
+  const tempRoot = await realpath(os.tmpdir());
+  const directory = await mkdtemp(path.join(tempRoot, 'phomax-enhance-test-'));
+  const capability = 'c'.repeat(64);
+  const firstStarted = Promise.withResolvers(), releaseFirst = Promise.withResolvers();
+  const secondStarted = Promise.withResolvers(), releaseSecond = Promise.withResolvers();
+  const started = [];
+  t.mock.method(FlowMedia.prototype, 'enhanceVideo', async projectId => {
+    started.push(projectId);
+    firstStarted.resolve();
+    await releaseFirst.promise;
+    throw new Error('Encoder failure');
+  });
+  t.mock.method(FlowMedia.prototype, 'removeWatermarks', async projectId => {
+    started.push(projectId);
+    secondStarted.resolve();
+    await releaseSecond.promise;
+    return [];
+  });
+  t.mock.method(FlowMedia.prototype, 'upscaleVideos', async projectId => { started.push(projectId); return []; });
+  const app = createApp({ directory, uiCapability: capability });
+  t.after(async () => {
+    releaseFirst.resolve(); releaseSecond.resolve();
+    await app.close();
+    const target = await realpath(directory);
+    assert.equal(path.dirname(target), tempRoot);
+    assert.match(path.basename(target), /^phomax-enhance-test-/u);
+    await rm(target, { recursive: true });
+  });
+  await once(app.server.listen(0, '127.0.0.1'), 'listening');
+  const origin = `http://127.0.0.1:${app.server.address().port}`;
+  const headers = { 'X-Studio-Session': capability, 'Content-Type': 'application/json' };
+  const store = new FlowMedia(directory).projects;
+  const projects = await Promise.all(['One', 'Two', 'Three'].map(name => store.create(name)));
+  const post = (route, projectId, stream = false) => fetch(origin + '/api/flow/' + route, {
+    method: 'POST', headers: { ...headers, ...(stream && { Accept: 'text/event-stream' }) },
+    body: JSON.stringify({ projectId, mediaId: randomUUID(), mediaIds: [randomUUID()] })
+  });
+  const first = post('enhance-video', projects[0].id);
+  await firstStarted.promise;
+  const second = await post('remove-watermark', projects[1].id, true);
+  const secondReader = second.body.getReader();
+  assert.match(new TextDecoder().decode((await secondReader.read()).value), /"stage":"queued"/u);
+  const third = await post('upscale-video', projects[2].id, true);
+  const thirdReader = third.body.getReader();
+  assert.match(new TextDecoder().decode((await thirdReader.read()).value), /"stage":"queued"/u);
+  assert.deepEqual(started, [projects[0].id]);
+  const activity = await (await fetch(origin + '/api/project-activity', { headers })).json();
+  assert.equal(activity.flow[projects[1].id], 'queuedVideoEnhancement');
+  assert.equal(activity.flow[projects[2].id], 'queuedVideoEnhancement');
+  const deletion = await fetch(origin + '/api/flow/projects/' + projects[1].id, { method: 'DELETE', headers });
+  assert.equal(deletion.status, 409);
+  releaseFirst.resolve();
+  assert.equal((await first).status, 400);
+  await secondStarted.promise;
+  assert.deepEqual(started, projects.slice(0, 2).map(project => project.id));
+  releaseSecond.resolve();
+  const finish = async reader => { while (!(await reader.read()).done) {} };
+  await Promise.all([finish(secondReader), finish(thirdReader)]);
+  assert.deepEqual(started, projects.map(project => project.id));
+});
 
 test('video enhancement keeps the intermediate outside the gallery and runs only missing steps', async t => {
   const tempRoot = await realpath(os.tmpdir());
